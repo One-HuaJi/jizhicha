@@ -61,7 +61,11 @@ class WidgetScheduleStore {
   }
 
   /// 把当前账号的课表写入小组件 JSON；任何失败都不影响主流程。
-  static Future<void> writeCurrentSchedule(String studentId) async {
+  static Future<void> writeCurrentSchedule(
+    String studentId, {
+    String? loadedTerm,
+    List<Map<String, String>>? loadedCourses,
+  }) async {
     try {
       final normalized = studentId.trim();
       if (normalized.isEmpty) {
@@ -76,33 +80,22 @@ class WidgetScheduleStore {
         return;
       }
 
-      final term = profile.scheduleTerms.first;
-      final html = await UserDataCacheStore.loadScheduleHtml(normalized, term);
-      if (html == null || html.trim().isEmpty) {
-        await clear();
-        return;
-      }
-
-      final courses = parseScheduleHtml(html);
-      if (courses.isEmpty) {
+      final payload = await currentPayload(
+        terms: profile.scheduleTerms,
+        settings: settings,
+        now: DateTime.now(),
+        loadHtml: (term) =>
+            UserDataCacheStore.loadScheduleHtml(normalized, term),
+        loadedTerm: loadedTerm,
+        loadedCourses: loadedCourses,
+      );
+      if (payload == null) {
         await clear();
         return;
       }
 
       final file = await _file();
-      await file.writeAsString(
-        jsonEncode(
-          buildPayload(
-            courses,
-            mode: settings.scheduleTimeMode,
-            peakShift: settings.peakShiftEnabled,
-            semesterStartDate: settings.semesterStartDate,
-            fallbackWeek: settings.currentWeek,
-            now: DateTime.now(),
-          ),
-        ),
-        flush: true,
-      );
+      await file.writeAsString(jsonEncode(payload), flush: true);
       // 数据落盘后立即刷新小组件，避免等 30 分钟轮询。
       try {
         await _channel.invokeMethod('refreshWidget');
@@ -110,6 +103,49 @@ class WidgetScheduleStore {
     } catch (_) {
       // 写失败不阻塞主流程。
     }
+  }
+
+  // 先选上课学期，再考虑复用页面的解析结果。手动浏览的学期和周次不参与提醒。
+  static Future<Map<String, dynamic>?> currentPayload({
+    required Iterable<String> terms,
+    required AppSettings settings,
+    required DateTime now,
+    required Future<String?> Function(String term) loadHtml,
+    String? loadedTerm,
+    List<Map<String, String>>? loadedCourses,
+  }) async {
+    final term = AcademicCalendar.startedTerms(
+      terms,
+      now: now,
+      semesterStart: settings.semesterStartDate,
+    ).firstOrNull;
+    if (term == null) return null;
+    final start = AcademicCalendar.startMondayFor(
+      term,
+      semesterStart: settings.semesterStartDate,
+    );
+    if (start == null ||
+        AcademicCalendar.weekNumberFor(start, now) >
+            AcademicCalendar.weeksPerAcademicYear) {
+      return null;
+    }
+    final List<Map<String, String>> courses;
+    if (term == loadedTerm && loadedCourses != null) {
+      courses = loadedCourses;
+    } else {
+      final html = await loadHtml(term);
+      if (html == null || html.trim().isEmpty) return null;
+      courses = parseScheduleHtml(html);
+    }
+    if (courses.isEmpty) return null;
+    final payload = buildPayload(
+      courses,
+      mode: settings.scheduleTimeMode,
+      peakShift: settings.peakShiftEnabled,
+      semesterStartDate: start.toIso8601String().substring(0, 10),
+      now: now,
+    );
+    return (payload['courses'] as List).isEmpty ? null : payload;
   }
 
   /// 构造小组件 JSON 的可测纯函数（不碰文件系统、不读平台通道）。

@@ -1,15 +1,14 @@
 package com.one.huaji
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.os.Build
-import android.util.Log
 import android.widget.RemoteViews
 import org.json.JSONObject
 import java.io.File
@@ -25,12 +24,7 @@ class AppWidget : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
     ) {
-        // 课表与设置只读一次，再传给每个 widgetId，避免 N 个实例重复读盘解析。
-        val json = readJson(context)
-        val settings = readSettings(context)
-        for (widgetId in appWidgetIds) {
-            updateWidget(context, appWidgetManager, widgetId, json, settings)
-        }
+        updateWidgets(context, appWidgetManager, appWidgetIds)
         scheduleNextReminder(context)
     }
 
@@ -71,60 +65,35 @@ class AppWidget : AppWidgetProvider() {
         /// 与 Dart 侧 `ScheduleTimeMode.automatic.storageValue` 一致。
         private const val MODE_AUTOMATIC = "automatic"
 
-        private const val TAG = "AppWidget"
-
-        /// release 版本不打任何调试日志（app 模块不生成 BuildConfig，
-        /// 所以用 ApplicationInfo.FLAG_DEBUGGABLE 判断，与 CampusVpnService 同一套模式）。
-        private var debugLogging = false
-
-        /// 保留原签名：自行读盘后转调带参重载。
-        fun updateWidget(context: Context, manager: AppWidgetManager, widgetId: Int) {
-            updateWidget(context, manager, widgetId, readJson(context), readSettings(context))
-        }
-
         /// 刷新全部已添加的小组件实例。
         ///
         /// 抽出来是为了让「开机 / 应用更新」路径也能复用同一份刷新逻辑，
         /// 避免在接收器里再抄一遍 widgetId 遍历。
-        fun refreshAll(context: Context) {
-            try {
+        fun refreshAll(context: Context): Boolean {
+            return runCatching {
                 val manager = AppWidgetManager.getInstance(context)
                 val component = ComponentName(context, AppWidget::class.java)
-                // 读盘只做一次，多个实例共用同一份数据。
-                val json = readJson(context)
-                val settings = readSettings(context)
-                for (id in manager.getAppWidgetIds(component)) {
-                    updateWidget(context, manager, id, json, settings)
-                }
-            } catch (_: Exception) {
-                // 刷新失败不影响提醒重排。
-            }
+                updateWidgets(context, manager, manager.getAppWidgetIds(component))
+            }.isSuccess
         }
 
-        fun updateWidget(
+        private fun updateWidgets(
             context: Context,
             manager: AppWidgetManager,
-            widgetId: Int,
-            json: JSONObject?,
-            settings: JSONObject,
+            widgetIds: IntArray,
         ) {
+            if (widgetIds.isEmpty()) return
             val views = RemoteViews(context.packageName, R.layout.appwidget)
+            val json = readJson(context)
+            val settings = readSettings(context)
             val showTeacherRoom = settings.optBoolean("showTeacherRoom", true)
 
             // 同一个 Calendar 贯穿本次刷新：周次、季节列、下一节课的排序基准都用它，
             // 避免跨午夜/跨季节边界时三个判断各自取到不同的一天。
             val now = Calendar.getInstance()
-            debugLogging =
-                (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
             // 周次不再直接读 `week` 快照：App 多周不打开时它会停在旧值，
             // weekValue 优先用落盘的 semesterStartDate 按当天日期现算。
             val week = json?.let { weekValue(it, now) } ?: 0
-            if (debugLogging) {
-                // 只打"解析出的选择"，不打任何课程内容/学生信息。
-                val mode = json?.optString(FIELD_SCHEDULE_TIME_MODE, MODE_AUTOMATIC)
-                    ?: MODE_AUTOMATIC
-                Log.d(TAG, "update: mode=$mode season=${seasonFor(mode, now)} week=$week")
-            }
             when {
                 json == null -> {
                     views.setTextViewText(R.id.widget_title, "暂无课表")
@@ -176,7 +145,7 @@ class AppWidget : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.widget_root, pending)
             }
 
-            manager.updateAppWidget(widgetId, views)
+            manager.updateAppWidget(widgetIds, views)
         }
 
         /// 调度下一个还需要提醒的上课闹钟（课前 reminderMinutes 分钟）。
@@ -216,40 +185,53 @@ class AppWidget : AppWidgetProvider() {
                     return
                 }
 
-                val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                val intent = Intent(context, ReminderReceiver::class.java).apply {
-                    action = ACTION_REMINDER
-                    putExtra("name", target.course.name)
-                    putExtra("start", target.course.start)
-                    putExtra("teacher", target.course.teacher)
-                    putExtra("room", target.course.room)
-                }
-                val pending = PendingIntent.getBroadcast(
-                    context,
-                    0,
-                    intent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                // Android 12(API 31) 起精确闹钟需用户授权，targetSdk 33+ 默认拒绝，
-                // 未授权时 setExactAndAllowWhileIdle 抛 SecurityException。降级为窗口
-                // 闹钟（不精确但无需权限），保证提醒不会完全失效。
-                if (canScheduleExactAlarm(context)) {
-                    alarm.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        target.triggerAt,
-                        pending,
-                    )
-                } else {
-                    alarm.setWindow(
-                        AlarmManager.RTC_WAKEUP,
-                        target.triggerAt,
-                        INEXACT_WINDOW_MS,
-                        pending,
-                    )
-                }
+                registerReminder(context, target)
             } catch (_: Exception) {
                 // 其它异常时静默跳过，不影响小组件渲染。
             }
+        }
+
+        private fun registerReminder(context: Context, target: ReminderTarget) {
+            val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(context, ReminderReceiver::class.java).apply {
+                action = ACTION_REMINDER
+                putExtra("name", target.course.name)
+                putExtra("start", target.course.start)
+                putExtra("teacher", target.course.teacher)
+                putExtra("room", target.course.room)
+            }
+            val pending = PendingIntent.getBroadcast(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            // Android 12(API 31) 起精确闹钟需用户授权，targetSdk 33+ 默认拒绝，
+            // 未授权时 setExactAndAllowWhileIdle 抛 SecurityException。降级为窗口
+            // 闹钟（不精确但无需权限），保证提醒不会完全失效。
+            if (canScheduleExactAlarm(context)) {
+                alarm.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    target.triggerAt,
+                    pending,
+                )
+            } else {
+                alarm.setWindow(
+                    AlarmManager.RTC_WAKEUP,
+                    target.triggerAt,
+                    INEXACT_WINDOW_MS,
+                    pending,
+                )
+            }
+        }
+
+        fun clearReminders(context: Context): Boolean {
+            val cancelled = cancelReminder(context)
+            val dismissed = runCatching {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(ReminderReceiver.NOTIFICATION_ID)
+            }.isSuccess
+            return cancelled && dismissed
         }
 
         /// 当前是否可以使用精确闹钟。API 31 以下无需授权。
@@ -263,8 +245,8 @@ class AppWidget : AppWidgetProvider() {
             }
         }
 
-        fun cancelReminder(context: Context) {
-            try {
+        fun cancelReminder(context: Context): Boolean {
+            return runCatching {
                 val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val intent = Intent(context, ReminderReceiver::class.java).apply {
                     action = ACTION_REMINDER
@@ -275,9 +257,11 @@ class AppWidget : AppWidgetProvider() {
                     intent,
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
                 )
-                if (pending != null) alarm.cancel(pending)
-            } catch (_: Exception) {
-            }
+                if (pending != null) {
+                    alarm.cancel(pending)
+                    pending.cancel()
+                }
+            }.isSuccess
         }
 
         /// 今天是 ISO 周几：1=周一 … 7=周日。

@@ -46,12 +46,12 @@ class EducationLoginPage extends StatefulWidget {
   State<EducationLoginPage> createState() => _EducationLoginPageState();
 }
 
-class _EducationLoginPageState extends State<EducationLoginPage> {
+class _EducationLoginPageState extends State<EducationLoginPage>
+    with AuthVisibilityGuard<EducationLoginPage> {
   late final TextEditingController _studentIdCtrl;
   final _passwordCtrl = TextEditingController();
   final _captchaCtrl = TextEditingController();
   List<StoredAccount> _savedAccounts = const [];
-  bool _showPassword = false;
   Uint8List? _captchaBytes;
   bool _loadingCaptcha = false;
   bool _loggingIn = false;
@@ -111,6 +111,7 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
     setState(() {
       _savedAccounts = accounts;
       if (selectedAccount != null) {
+        showSensitiveValue = false;
         _studentIdCtrl.text = selectedAccount.username;
         _passwordCtrl.text = selectedAccount.password;
       }
@@ -121,6 +122,7 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
     setState(() {
       _studentIdCtrl.text = account.username;
       _passwordCtrl.text = account.password;
+      showSensitiveValue = false;
       _error = null;
     });
   }
@@ -501,43 +503,19 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
         return;
       }
       if (!mounted) return;
-      final failedSuffix = syncResult.failedTerms.isEmpty
-          ? ''
-          : '；${syncResult.failedTerms.length} 个学期暂未更新，已保留原本地数据';
-      final gradeSuffix = !widget.syncGrades || syncResult.gradesUpdated
-          ? ''
-          : '；成绩更新不完整，已保留原本地成绩';
-      final gradeScopeText = syncResult.gradesFetchedAll
-          ? '全部成绩'
-          : widget.gradeTerm != null
-          ? '${widget.gradeTerm}成绩'
-          : '最新学期成绩';
-      final savedDataPrefix = syncResult.schedulesUpdated
-          ? syncResult.schedulesFetchedAll
-                ? '已保存 ${syncResult.savedTermCount} 个学期课表'
-                : widget.scheduleTerm != null
-                ? '已更新 ${widget.scheduleTerm} 课表'
-                : widget.syncGrades
-                ? '已保存最新一期课表和 '
-                : '已保存最新一期课表'
-          : syncResult.schedulesSkipped
-          ? '本地已有课表，跳过课表保存；'
-          : widget.syncSchedules
-          ? '本次未找到已发布课表；'
-          : '已更新 ';
-      final gradeDescription = widget.syncGrades
-          ? '${syncResult.gradeCount} 条$gradeScopeText'
-          : '';
-      final notice = widget.syncGrades
-          ? '$savedDataPrefix$gradeDescription$failedSuffix$gradeSuffix'
-          : '$savedDataPrefix${failedSuffix.isEmpty ? '' : failedSuffix}';
+      final notice = syncResult.message(
+        schedules: widget.syncSchedules,
+        grades: widget.syncGrades,
+      );
       final completeNotice = credentialNotice == null
           ? notice
           : '$notice；$credentialNotice';
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute(
-          builder: (_) =>
-              HomePage(studentId: studentId, initialNotice: completeNotice),
+          builder: (context) => HomePage(
+            studentId: studentId,
+            initialNotice: completeNotice,
+          ),
         ),
         (_) => false,
       );
@@ -550,7 +528,8 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
                 studentId: studentId,
                 // 不把 $error 原始异常贴给用户；同步失败的具体原因
                 // 可以在课表/成绩页重试时看到更明确的提示。
-                initialNotice: '已登录，但本次数据同步未完成，'
+                initialNotice:
+                    '已登录，但本次数据同步未完成，'
                     '稍后可在课表或成绩页面重试更新',
               ),
             ),
@@ -608,7 +587,7 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
                   ),
                 ),
                 const SizedBox(height: 28),
-                TextField(
+                AuthTextField(
                   controller: _studentIdCtrl,
                   keyboardType: TextInputType.number,
                   decoration: InputDecoration(
@@ -618,16 +597,17 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
                   ),
                 ),
                 const SizedBox(height: 16),
-                TextField(
+                AuthTextField(
                   controller: _passwordCtrl,
-                  obscureText: !_showPassword,
+                  obscureText: !showSensitiveValue,
                   decoration: InputDecoration(
                     labelText: '教务系统密码',
                     prefixIcon: Icon(Icons.lock_outline),
                     suffixIcon: AuthPasswordVisibilityButton(
-                      visible: _showPassword,
-                      onPressed: () =>
-                          setState(() => _showPassword = !_showPassword),
+                      visible: showSensitiveValue,
+                      onPressed: () => setState(
+                        () => showSensitiveValue = !showSensitiveValue,
+                      ),
                     ),
                   ),
                 ),
@@ -636,12 +616,9 @@ class _EducationLoginPageState extends State<EducationLoginPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
-                      child: TextField(
+                      child: AuthTextField(
                         controller: _captchaCtrl,
                         keyboardType: TextInputType.visiblePassword,
-                        textCapitalization: TextCapitalization.none,
-                        autocorrect: false,
-                        enableSuggestions: false,
                         onChanged: (value) {
                           final lower = value.toLowerCase();
                           if (lower != value) {

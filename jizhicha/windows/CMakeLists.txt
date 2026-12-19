@@ -77,24 +77,31 @@ add_custom_target(huse_vpn_ffi_build
   VERBATIM
 )
 
-set(HUSE_WINTUN_DLL "${HUSE_VPN_SOURCE_DIR}/target/release/wintun.dll")
-if(NOT EXISTS "${HUSE_WINTUN_DLL}")
-  set(HUSE_WINTUN_DLL "${HUSE_VPN_SOURCE_DIR}/target/debug/wintun.dll")
-endif()
-# Keep the signed runtime DLL in the source tree as a final fallback.  A clean
-# checkout has no Cargo target directory yet, so relying only on target/...
-# silently produces a Windows package that starts without Wintun and fails at
-# the first VPN connection.
-if(NOT EXISTS "${HUSE_WINTUN_DLL}")
-  set(HUSE_WINTUN_DLL "${CMAKE_CURRENT_SOURCE_DIR}/wintun/wintun.dll")
+# Always use the signed amd64 DLL from the official Wintun 0.14.1 archive.
+# Do not pick up stale copies from an unrelated Cargo build.
+set(HUSE_WINTUN_DLL "${CMAKE_CURRENT_SOURCE_DIR}/wintun/wintun.dll")
+file(SHA256 "${HUSE_WINTUN_DLL}" WINTUN_SHA256)
+if(NOT WINTUN_SHA256 STREQUAL "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce")
+  message(FATAL_ERROR "Expected the original Wintun 0.14.1 amd64 DLL")
 endif()
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
 
+# Cache the portable bundle location before any plugin downloads can fail.
+# Otherwise a second configure keeps CMake's default under Program Files.
+set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+# Make the "install" step default, as it's required to run.
+set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
+endif()
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
+# Use the plugin's versioned x64 runtime, even when a system SDK is installed.
+set(USE_SYSTEM_ONNXRUNTIME OFF CACHE BOOL "Bundle ONNX Runtime")
 include(flutter/generated_plugins.cmake)
 
 # Some third-party Windows plugins contain UTF-8 comments. The runner uses
@@ -115,15 +122,15 @@ endif()
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)
 # so that building and running from within Visual Studio will work.
-set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
-# Make the "install" step default, as it's required to run.
-set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-endif()
-
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
+
+# Ship the release CRT beside the executable for machines without Visual Studio.
+if(MSVC)
+  set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${INSTALL_BUNDLE_LIB_DIR}")
+  set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT Runtime)
+  include(InstallRequiredSystemLibraries)
+endif()
 
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
@@ -143,10 +150,17 @@ if(HUSE_VPN_FFI_DLL)
 endif()
 
 # 打包 wintun.dll（HUSE VPN 依赖的 Windows TUN 驱动包装，必须与客户端同目录）。
-if(EXISTS "${HUSE_WINTUN_DLL}")
-  install(FILES "${HUSE_WINTUN_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    RENAME "wintun.dll" COMPONENT Runtime)
-endif()
+install(FILES "${HUSE_WINTUN_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  RENAME "wintun.dll" COMPONENT Runtime)
+
+# Keep the notices for the bundled native libraries with the distribution.
+set(ONNX_DIST "${flutter_onnxruntime_BINARY_DIR}/onnxruntime/onnxruntime-win-x64-${ONNXRUNTIME_VERSION}")
+install(FILES "${ONNX_DIST}/LICENSE" "${ONNX_DIST}/ThirdPartyNotices.txt"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/licenses/onnxruntime" COMPONENT Runtime)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/wintun/LICENSE.txt"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/licenses/wintun" COMPONENT Runtime)
+install(FILES "${HUSE_VPN_SOURCE_DIR}/vendor/wintun-bindings-0.6.4/LICENSE"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/licenses/wintun-bindings" COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"

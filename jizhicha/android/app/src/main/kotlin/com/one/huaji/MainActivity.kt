@@ -117,9 +117,12 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
-        // 校园地图（内嵌 WebView）：把 H5 的地理定位请求接到系统运行时权限上。
-        // 实现全部在新文件 CampusMapGeolocation.kt 里，这里只做注册。
+        CampusRepair.register(this, flutterEngine.dartExecutor.binaryMessenger)
         CampusMapGeolocation.register(this, flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            OfflineCampusMapFactory.TYPE,
+            OfflineCampusMapFactory(flutterEngine.dartExecutor.binaryMessenger),
+        )
     }
 
     /// 通过系统分享面板发送应用私有目录里的文件。
@@ -188,8 +191,8 @@ class MainActivity : FlutterActivity() {
     private fun refreshWidget() {
         // 与「开机 / 应用更新」路径共用同一份刷新实现（AppWidget.refreshAll），
         // 避免两处各抄一遍 widgetId 遍历后行为漂移。
-        AppWidget.refreshAll(this)
         AppWidget.scheduleNextReminder(this)
+        AppWidget.refreshAll(this)
     }
 
     /**
@@ -203,7 +206,7 @@ class MainActivity : FlutterActivity() {
             java.io.File(flutterDir, "widget_schedule.json").delete()
         } catch (_: Exception) {
         }
-        AppWidget.cancelReminder(this)
+        AppWidget.clearReminders(this)
         refreshWidget()
     }
 
@@ -309,8 +312,7 @@ class MainActivity : FlutterActivity() {
     ) {
         // 必须调 super：Flutter 插件（如 gal 的存储权限）也走这条回调。
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        // 校园地图的定位权限（请求码 1002）由 CampusMapGeolocation 接管。
-        if (CampusMapGeolocation.onRequestPermissionsResult(requestCode, grantResults)) return
+        if (CampusMapGeolocation.onRequestPermissionsResult(this, requestCode, grantResults)) return
         if (requestCode != NOTIFICATION_PERMISSION_REQUEST) return
         val pending = pendingNotificationResult ?: return
         pendingNotificationResult = null
@@ -323,6 +325,7 @@ class MainActivity : FlutterActivity() {
         // 欠 Dart 的回应必须在销毁前补上，否则 invokeMethod 的 Future 永久挂起。
         pendingNotificationResult?.success(false)
         pendingNotificationResult = null
+        CampusMapGeolocation.detach(this)
         super.onDestroy()
     }
 

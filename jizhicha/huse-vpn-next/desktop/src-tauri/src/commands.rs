@@ -1,7 +1,7 @@
 use huse_vpn_core::nc::NcAuthReply;
-use huse_vpn_core::sac::{notify_safeupdate, SacClient, SacDiagnostics};
-use huse_vpn_core::tls::RawTlsClient;
-use huse_vpn_core::tunnel::{run_target_tunnel_with_ready, GatewayRoute};
+use huse_vpn_core::sac::{notify_safeupdate_via, SacClient, SacDiagnostics};
+use huse_vpn_core::tunnel::run_target_tunnel_with_ready;
+use huse_vpn_core::{error::diagnostic_error, vpn_debug};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -187,19 +187,15 @@ impl SessionWriter {
         })
     }
 
-    fn fail(
-        &self,
-        username: &str,
-        stage: &str,
-        message: impl Into<String>,
-    ) -> Result<ConnectionStatus, String> {
-        let message = message.into();
+    fn fail(&self, stage: &str, error: impl std::fmt::Display) -> Result<ConnectionStatus, String> {
+        let message = diagnostic_error(error);
         self.write(|status| {
-            status.connected = false;
-            status.stage = stage.to_string();
-            status.message = "连接未完成".into();
-            status.username = Some(username.to_string());
-            status.error = Some(message.clone());
+            *status = ConnectionStatus {
+                stage: stage.into(),
+                message: "连接未完成".into(),
+                error: Some(message.clone()),
+                ..ConnectionStatus::default()
+            };
         });
         Err(message)
     }
@@ -242,7 +238,8 @@ impl VpnState {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+// Live connection fields are needed by Flutter. Never dump the status as Debug.
+#[derive(Clone, Serialize)]
 pub struct ConnectionStatus {
     connected: bool,
     stage: String,
@@ -256,7 +253,7 @@ pub struct ConnectionStatus {
     error: Option<String>,
 }
 
-pub fn prepare_connect(state: &VpnState, username: &str) {
+pub fn prepare_connect(state: &VpnState) {
     // 只写"准备中"提示，**不**递增代次：此刻可能已经有一个连接流程在推进，
     // 递增代次会把它的状态写入全部作废（隧道照建、状态却不再更新）。写入仍走
     // 代次校验，万一中途真的有新会话开始，这次提示会被丢弃而不是污染新会话。
@@ -264,7 +261,6 @@ pub fn prepare_connect(state: &VpnState, username: &str) {
         *status = ConnectionStatus {
             stage: "starting".into(),
             message: "正在启动校园 VPN".into(),
-            username: Some(username.to_string()),
             ..ConnectionStatus::default()
         };
     });
@@ -432,7 +428,7 @@ fn enable_campus_proxy_bypass(state: &VpnState) -> Result<(), String> {
     };
     write_system_proxy_override(Some(&updated))?;
     *state.campus_proxy_bypass_added.lock().unwrap() = true;
-    eprintln!("HUSE VPN: added {CAMPUS_PROXY_BYPASS} to the system proxy bypass list");
+    vpn_debug!("HUSE VPN: updated system proxy bypass list");
     Ok(())
 }
 
@@ -464,8 +460,8 @@ fn restore_campus_proxy_bypass(state: &VpnState) {
             write_system_proxy_override(Some(&updated))
         }
     })();
-    if let Err(error) = result {
-        eprintln!("HUSE VPN: failed to restore system proxy bypass list: {error}");
+    if result.is_err() {
+        vpn_debug!("HUSE VPN: failed to restore system proxy bypass list");
     }
 }
 
@@ -539,12 +535,10 @@ async fn connect_session(
 ) -> Result<ConnectionStatus, String> {
     stop_tunnel(state).await;
     let password = Zeroizing::new(password);
-    let source_label = auth_source.as_deref().unwrap_or("SAM-all");
     session.write(|status| {
         *status = ConnectionStatus {
             stage: "sac".into(),
-            message: format!("正在通过学校 VPN 网关的 {source_label} 原生认证"),
-            username: Some(username.clone()),
+            message: "正在向学校网关认证".into(),
             ..ConnectionStatus::default()
         };
     });
@@ -552,24 +546,17 @@ async fn connect_session(
     let address: SocketAddr = SERVER
         .parse()
         .map_err(|error| format!("invalid gateway address: {error}"))?;
-    let gateway_ip = match address.ip() {
-        std::net::IpAddr::V4(ip) => ip,
-        std::net::IpAddr::V6(_) => {
-            return session.fail(&username, "route_error", "Gateway must use an IPv4 address")
-        }
+    let sac_client = match SacClient::on_physical_interface(address).await {
+        Ok(client) => client,
+        Err(error) => return session.fail("route_error", error),
     };
-    let gateway_route = match GatewayRoute::install(gateway_ip) {
-        Ok(route) => route,
-        Err(error) => return session.fail(&username, "route_error", error.to_string()),
-    };
-    let sac_client = SacClient::new(address);
     let sac = sac_client
         .login_with_source(&username, password.as_str(), auth_source.as_deref())
         .await;
     drop(password);
     let (sac_login, sac_diagnostics) = match sac {
         Ok(value) => value,
-        Err(error) => return session.fail(&username, "sac_error", error.to_string()),
+        Err(error) => return session.fail("sac_error", error),
     };
     session.write(|status| status.sac = Some(sac_diagnostics));
 
@@ -582,9 +569,9 @@ async fn connect_session(
     );
     let hardware_addresses = local_hardware_addresses();
     if hardware_addresses.is_empty() {
-        eprintln!("HUSE VPN GET_USERDATA: no local hardware addresses found");
+        vpn_debug!("HUSE VPN GET_USERDATA: no local hardware addresses found");
     } else {
-        eprintln!(
+        vpn_debug!(
             "HUSE VPN GET_USERDATA: collected {} local hardware addresses",
             hardware_addresses.len()
         );
@@ -592,7 +579,7 @@ async fn connect_session(
     let (userdata_request_len, userdata_response_len, userdata_result) =
         match sac_client.get_userdata(&ticket, &hardware_addresses).await {
             Ok(value) => value,
-            Err(error) => return session.fail(&username, "session_error", error.to_string()),
+            Err(error) => return session.fail("session_error", error),
         };
     session.write(|status| {
         if let Some(sac) = status.sac.as_mut() {
@@ -603,7 +590,6 @@ async fn connect_session(
     });
     if userdata_result != 0 {
         return session.fail(
-            &username,
             "session_error",
             format!(
                 "Gateway GET_USERDATA rejected session setup with status 0x{userdata_result:08x}"
@@ -612,21 +598,21 @@ async fn connect_session(
     }
 
     session.set_stage("tls", "正在建立兼容网关的 TLS 数据通道");
-    let mut tls = match RawTlsClient::connect(address).await {
+    let mut tls = match sac_client.open_channel().await {
         Ok(tls) => tls,
-        Err(error) => return session.fail(&username, "tls_error", error.to_string()),
+        Err(error) => return session.fail("tls_error", error),
     };
 
     session.set_stage("nc_auth", "正在使用 NC Ticket 请求虚拟 IP 和校园路由");
     if let Err(error) = tls.send_nc_auth(&ticket, &username).await {
-        return session.fail(&username, "nc_error", error.to_string());
+        return session.fail("nc_error", error);
     }
-    if let Err(error) = notify_safeupdate(address, &ticket).await {
-        eprintln!("HUSE VPN session notification skipped: {error}");
+    if let Err(error) = notify_safeupdate_via(&sac_client, &ticket).await {
+        vpn_debug!("HUSE VPN session notification skipped: {error:?}");
     }
     let reply = match tls.read_nc_auth_reply().await {
         Ok(reply) => reply,
-        Err(error) => return session.fail(&username, "nc_error", error.to_string()),
+        Err(error) => return session.fail("nc_error", error),
     };
     let virtual_ip = reply.virtual_ip.clone();
     let routes = reply_routes(&reply);
@@ -634,7 +620,7 @@ async fn connect_session(
     session.set_stage("adapter", "正在创建 Wintun 并安装校园目标路由");
     let wintun = match find_wintun() {
         Ok(path) => path,
-        Err(error) => return session.fail(&username, "adapter_error", error),
+        Err(error) => return session.fail("adapter_error", error),
     };
     let tunnel_session = session.clone();
     let tunnel_alive = state.tunnel_alive.clone();
@@ -643,26 +629,15 @@ async fn connect_session(
     // 隧道即将运行：存活判定从此刻起有效，心跳才会继续续期。
     state.tunnel_alive.store(true, Ordering::SeqCst);
     let task = tokio::spawn(async move {
-        let result = run_target_tunnel_with_ready(
-            tls,
-            &reply,
-            &REQUIRED_TARGETS,
-            wintun,
-            gateway_route,
-            ready_tx,
-        )
-        .await;
+        let result =
+            run_target_tunnel_with_ready(tls, &reply, &REQUIRED_TARGETS, wintun, ready_tx).await;
         // 隧道结束：先让存活判定说真话，再写终态（写入仍受代次校验保护）。
         tunnel_alive.store(false, Ordering::SeqCst);
         let error = match result {
             Ok(()) => "隧道意外停止".to_string(),
             Err(error) => error.to_string(),
         };
-        tunnel_session.write(|status| {
-            status.connected = false;
-            status.stage = "tunnel_stopped".into();
-            status.error = Some(error);
-        });
+        let _ = tunnel_session.fail("tunnel_stopped", error);
         // 主动取消心跳（缺陷 2）：隧道都没了还继续续期，会把 tunnel_stopped
         // 覆盖回 connected，UI 就会显示"已连接"而实际没有隧道。
         let heartbeat = lock_task(&heartbeat_slot).take();
@@ -677,19 +652,19 @@ async fn connect_session(
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             stop_tunnel(state).await;
-            return session.fail(&username, "adapter_error", error);
+            return session.fail("adapter_error", error);
         }
         Err(_) => {
             stop_tunnel(state).await;
-            return session.fail(&username, "adapter_error", "隧道任务在路由就绪前停止");
+            return session.fail("adapter_error", "隧道任务在路由就绪前停止");
         }
     }
 
-    if let Err(error) = enable_campus_proxy_bypass(state) {
-        eprintln!("HUSE VPN: campus browser proxy bypass skipped: {error}");
+    if enable_campus_proxy_bypass(state).is_err() {
+        vpn_debug!("HUSE VPN: campus browser proxy bypass skipped");
     }
 
-    let heartbeat_client = SacClient::new(address);
+    let heartbeat_client = sac_client;
     let heartbeat_ticket = ticket;
     let heartbeat_session = session.clone();
     let heartbeat_alive = state.tunnel_alive.clone();
@@ -718,7 +693,7 @@ async fn connect_session(
                                 status.error = None;
                             }
                         });
-                        eprintln!(
+                        vpn_debug!(
                             "HUSE VPN heartbeat recovered after {consecutive_failures} failures"
                         );
                     }
@@ -730,11 +705,11 @@ async fn connect_session(
                     heartbeat_session.write(|status| {
                         if status.connected || heartbeat_may_restore_stage(&status.stage) {
                             status.stage = HEARTBEAT_ERROR_STAGE.into();
-                            status.error = Some(error.to_string());
+                            status.error = Some(diagnostic_error(&error));
                         }
                     });
-                    eprintln!(
-                        "HUSE VPN heartbeat failed ({consecutive_failures} consecutive), retrying in {:?}: {error}",
+                    vpn_debug!(
+                        "HUSE VPN heartbeat failed ({consecutive_failures} consecutive), retrying in {:?}: {error:?}",
                         heartbeat_backoff(consecutive_failures)
                     );
                 }
@@ -831,7 +806,7 @@ pub async fn get_status_inner(state: &VpnState) -> Result<ConnectionStatus, Stri
     Ok(state.status.lock().unwrap().clone())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ControlConnectRequest {
     username: String,
     password: String,
@@ -843,25 +818,25 @@ struct ControlConnectRequest {
 pub async fn run_control_server(app: AppHandle) {
     let listener = match TcpListener::bind(("127.0.0.1", CONTROL_PORT)).await {
         Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("HUSE VPN control server unavailable: {error}");
+        Err(_) => {
+            vpn_debug!("HUSE VPN control server unavailable");
             return;
         }
     };
-    eprintln!("HUSE VPN control server listening on 127.0.0.1:{CONTROL_PORT}");
+    vpn_debug!("HUSE VPN control server ready");
 
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(value) => value,
-            Err(error) => {
-                eprintln!("HUSE VPN control connection failed: {error}");
+            Err(_) => {
+                vpn_debug!("HUSE VPN control connection failed");
                 continue;
             }
         };
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_control_connection(stream, app).await {
-                eprintln!("HUSE VPN control request failed: {error}");
+            if handle_control_connection(stream, app).await.is_err() {
+                vpn_debug!("HUSE VPN control request failed");
             }
         });
     }
@@ -1162,7 +1137,7 @@ async fn probe_campus_page_direct(
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct CampusProbe {
     target: String,
     ok: bool,
@@ -1201,6 +1176,30 @@ pub async fn probe_campus_page(state: State<'_, VpnState>) -> Result<CampusProbe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_status_drops_account_network_fields_and_external_text() {
+        let state = VpnState::new();
+        let writer = state.writer(state.generation.begin());
+        writer.write(|status| {
+            status.username = Some("demo-account".into());
+            status.virtual_ip = Some("192.0.2.8".into());
+            status.routes.push("192.0.2.0/24".into());
+            status.connected = true;
+        });
+        let result = writer.fail("sac_error", "SAC LOGIN rejected (0x020004ab) demo-secret");
+        assert_eq!(
+            result.err().as_deref(),
+            Some("SAC LOGIN rejected (0x020004ab)")
+        );
+        let status = writer.snapshot();
+        assert!(!status.connected);
+        assert_eq!(status.stage, "sac_error");
+        let json = serde_json::to_string(&status).unwrap();
+        for private in ["demo-account", "demo-secret", "192.0.2."] {
+            assert!(!json.contains(private));
+        }
+    }
 
     /// 缺陷 1 的纯逻辑：代次严格递增。
     #[test]

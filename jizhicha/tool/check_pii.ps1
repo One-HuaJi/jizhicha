@@ -24,9 +24,8 @@
 [CmdletBinding()]
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSCommandPath)),
-    # CI 用：违规只打印「路径:行号 [规则名]」，不打印命中原文。
-    # CI 日志公开可读，打印原文等于把守卫该拦下的内容又公开一次。
-    [switch]$NoValueInOutput
+    # 调试终端和 CI 默认都不回显命中原文。
+    [switch]$NoValueInOutput = $true
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,15 +38,17 @@ $AllowedClassNames = @('生教2401班')
 $AllowedTeacherNames = @('张三', '李四', '王五', '赵六', '钱七', '示例教师')
 
 # 个别文件里有作者明确保留的历史测试夹具（2026-11-02 决策：不改）。
-$RoomRuleSkipFiles = @('huse-vpn-next/core/src/nc.rs')
+# 从应用目录或仓库根运行时，git ls-files 对同一个测试文件给出不同的相对路径。
+$RoomRuleSkipFiles = @('huse-vpn-next/core/src/nc.rs', 'jizhicha/huse-vpn-next/core/src/nc.rs')
 # 作者 2026-11-02 决策：这两个会话 IP 是协议单测夹具，保留不改（见 HANDOFF §9.23）。
-$SessionIpSkipFiles = @('huse-vpn-next/core/src/nc.rs')
+$SessionIpSkipFiles = @('huse-vpn-next/core/src/nc.rs', 'jizhicha/huse-vpn-next/core/src/nc.rs')
 
 $Rules = @(
     @{ Name = 'student-id';   Pattern = '\b20\d{10}\b' }
     @{ Name = 'class-name';   Pattern = '生教\d{4}班' }
     @{ Name = 'session-ip';   Pattern = '\b172\.16\.\d{1,3}\.\d{1,3}\b' }
-    @{ Name = 'local-path';   Pattern = '[A-Za-z]:[\/]Users[\/]|D:[\/]AAAAA|/home/[a-z]' }
+    # 同时匹配普通路径和 JSON 转义的反斜杠，跳过不含用户名的路径模板。
+    @{ Name = 'local-path';   Pattern = '(?i)[a-z]:[\\/]+Users[\\/]+(?=[\p{L}\p{N}_.-])|D:[\\/]+AAAAA|/home/[a-z]' }
     @{ Name = 'room-number';  Pattern = '[一-龥]{2,5}楼[A-Z]?[0-9]{3}' }
 )
 

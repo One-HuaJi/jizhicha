@@ -9,6 +9,9 @@
 
 .EXAMPLE
 pwsh tool/verify_release_apk.ps1 -Apk release/official/v1.1.1/jizhicha-1.1.1-arm64-v8a.apk -ExpectedVersionName 1.1.1 -ExpectedVersionCode 13001
+
+.EXAMPLE
+pwsh tool/verify_release_apk.ps1 -Apk app-release.apk -ExpectedVersionName 1.1.2 -ExpectedVersionCode 15000 -ExpectedAbi x86_64
 #>
 [CmdletBinding()]
 param(
@@ -16,10 +19,11 @@ param(
     [Parameter(Mandatory = $true)][string]$ExpectedVersionName,
     [Parameter(Mandatory = $true)][int]$ExpectedVersionCode,
     [string]$ExpectedPackage = 'com.one.huaji',
-    [string[]]$ExpectedAbi = @('arm64-v8a'),
+    [ValidateSet('arm64-v8a', 'x86_64')][string]$ExpectedAbi = 'arm64-v8a',
     # 期望的签名证书 SHA-256（大写十六进制，不带冒号）。留空则只要求「已签名且校验通过」。
     [string]$ExpectedCertSha256 = '',
-    [string]$AndroidSdk = ''
+    [string]$AndroidSdk = '',
+    [switch]$RequireCompressedNativeLibs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,11 +70,8 @@ $packageName = if ($packageLine -match "name='([^']+)'") { $Matches[1] } else { 
 $versionCode = if ($packageLine -match "versionCode='(\d+)'") { [int]$Matches[1] } else { -1 }
 $versionName = if ($packageLine -match "versionName='([^']*)'") { $Matches[1] } else { '' }
 
-$nativeCode = @()
 $nativeLine = $badging | Where-Object { $_ -like 'native-code:*' } | Select-Object -First 1
-if ($nativeLine -and $nativeLine -match 'native-code:\s*\[?([^\]]*)\]?') {
-    $nativeCode = $Matches[1].Split(',') | ForEach-Object { $_.Trim().Trim("'") } | Where-Object { $_ }
-}
+$nativeCode = @([regex]::Matches([string]$nativeLine, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
 
 Write-Host "package      : $packageName"
 Write-Host "versionName  : $versionName"
@@ -81,18 +82,55 @@ if ($packageName -ne $ExpectedPackage) { Fail "包名不符：期望 $ExpectedPa
 if ($versionName -ne $ExpectedVersionName) { Fail "versionName 不符：期望 $ExpectedVersionName，实际 $versionName" }
 if ($versionCode -ne $ExpectedVersionCode) { Fail "versionCode 不符：期望 $ExpectedVersionCode，实际 $versionCode" }
 
-$installedIn = $nativeCode -join ','
-$wantedIn = $ExpectedAbi -join ','
-if ($installedIn -ne $wantedIn) { Fail "ABI 不符：期望 $wantedIn，实际 $installedIn" }
+if ($nativeCode.Count -ne 1 -or $nativeCode[0] -cne $ExpectedAbi) {
+    Fail "ABI 不符：期望 $ExpectedAbi，实际 $($nativeCode -join ', ')"
+}
 
-# ---- 2) apksigner：必须已签名且校验通过 ----
+if ($RequireCompressedNativeLibs) {
+    $manifest = & $aapt2 dump xmltree $Apk --file AndroidManifest.xml 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not ($manifest -match 'android:extractNativeLibs(?:\(0x[0-9a-f]+\))?=true\s*$')) {
+        Fail 'GitHub APK 未声明安装时解压原生库'
+    }
+}
+
+# ---- 2) aapt2 只列目录，继续核对会在运行时加载的每个原生库及 ELF 架构。----
+$requiredLibraries = @(
+    'libapp.so', 'libflutter.so', 'libdartjni.so', 'libhuse_vpn_mobile_ffi.so',
+    'libonnxruntime.so', 'libonnxruntime4j_jni.so'
+)
+$expectedMachine = if ($ExpectedAbi -eq 'x86_64') { 62 } else { 183 } # EM_X86_64 / EM_AARCH64
+$archive = [System.IO.Compression.ZipFile]::OpenRead($Apk)
+try {
+    foreach ($library in $requiredLibraries) {
+        $entry = $archive.GetEntry("lib/$ExpectedAbi/$library")
+        if ($null -eq $entry) { Fail "APK 缺少 $ExpectedAbi 原生库：$library" }
+        if ($RequireCompressedNativeLibs -and $entry.CompressedLength -ge $entry.Length) {
+            Fail "GitHub APK 原生库未压缩：$library"
+        }
+        $reader = [System.IO.BinaryReader]::new($entry.Open())
+        try {
+            $header = $reader.ReadBytes(20)
+        } finally {
+            $reader.Dispose()
+        }
+        # ELF64、小端，e_machine 位于偏移 18 处。
+        if ($header.Length -ne 20 -or [BitConverter]::ToString($header, 0, 6) -ne '7F-45-4C-46-02-01' -or
+            $header[18] -ne $expectedMachine -or $header[19] -ne 0) {
+            Fail "原生库不是有效的 $ExpectedAbi ELF64 文件：$library"
+        }
+    }
+} finally {
+    $archive.Dispose()
+}
+Write-Host "native libs  : $ExpectedAbi ($($requiredLibraries.Count) checked)"
+
+# ---- 3) apksigner：必须已签名且校验通过 ----
 $verifyOutput = & $apksigner verify --verbose --print-certs $Apk 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "apksigner verify 失败：$verifyOutput" }
 $certLine = $verifyOutput | Where-Object { $_ -match 'certificate SHA-256 digest:' } | Select-Object -First 1
 if (-not $certLine) { Fail 'apksigner 输出里没有证书 SHA-256' }
-# apksigner 输出的标签本身含冒号：`Signer #1 certificate SHA-256 digest: AB:CD…`。
-# 必须取**最后一个**冒号后的值；用 -split 2 会把 `CERTIFICATE SHA-256 DIGEST …` 也留下。
-$certSha256 = ($certLine -split ':')[-1].Trim().Replace(':','').ToUpperInvariant()
+# 只取 digest 标签之后的部分，同时接受连续十六进制和冒号分隔的指纹。
+$certSha256 = ($certLine -split 'certificate SHA-256 digest:', 2)[1].Trim().Replace(':','').ToUpperInvariant()
 if ($certSha256 -notmatch '^[0-9A-F]{64}$') { Fail "无法解析签名证书 SHA-256：$certLine" }
 Write-Host "signer SHA256: $certSha256"
 

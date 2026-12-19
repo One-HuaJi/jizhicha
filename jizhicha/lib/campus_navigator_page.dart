@@ -72,9 +72,7 @@ class _CampusNavigatorPageState extends State<CampusNavigatorPage> {
     if (_disconnecting) return;
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(
-        builder: (_) => HomePage(studentId: widget.studentId),
-      ),
+      MaterialPageRoute(builder: (_) => HomePage(studentId: widget.studentId)),
       (_) => false,
     );
   }
@@ -101,9 +99,7 @@ class _CampusNavigatorPageState extends State<CampusNavigatorPage> {
       await JwxtClient().resetSession();
       if (!mounted) return;
       Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder: (_) => VpnSetupPage(mode: AppMode.vpnOnly),
-        ),
+        MaterialPageRoute(builder: (_) => VpnSetupPage(mode: AppMode.vpnOnly)),
         (_) => false,
       );
     } finally {
@@ -175,7 +171,7 @@ class _CampusNavigatorPageState extends State<CampusNavigatorPage> {
                             ),
                             const SizedBox(height: 5),
                             Text(
-                              '学号：${widget.studentId}',
+                              '账号：${widget.studentId}',
                               style: TextStyle(
                                 color: colorScheme.onSurfaceVariant,
                               ),

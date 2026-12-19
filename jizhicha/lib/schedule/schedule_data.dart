@@ -1,44 +1,53 @@
-// 课表页职责：本地课表与学期数据的加载、缓存读取与周日自动跳周。
+// 课表页职责：加载学期数据和离线课表。
 part of 'schedule_page.dart';
 
 mixin _SchedulePageDataSection on _SchedulePageShared {
+  Map<String, DateTime> _termSavedAt = const {};
+  String? _manualTerm;
+
   Future<void> _initialize() async {
-    final settings = await AppSettings.load();
-    // 根据开学日期自动计算当前周次；尚未开始或已超过20周则保留用户上次选择。
-    final startDate = DateTime.tryParse(settings.semesterStartDate);
-    if (startDate != null) {
-      final w = AcademicCalendar.weekNumberFor(startDate, DateTime.now());
-      if (w >= 1 && w <= AcademicCalendar.weeksPerAcademicYear) {
-        settings.currentWeek = w;
-      }
+    if (widget.preview) {
+      // 不读取个人课表、历史学期或原始 HTML，也不写入小组件缓存。
+      _settings = AppSettings(courseColorEnabled: true);
+      _terms = const [PreviewData.term];
+      _selectedTerm = PreviewData.term;
+      _syncWeek(DateTime.now());
+      _courses = PreviewData.courses;
+      _loading = false;
+      return;
     }
+    final settings = await AppSettings.load();
     final profile = await UserDataCacheStore.loadProfile(widget.studentId);
     if (!mounted) return;
 
     if (profile != null && profile.scheduleTerms.isNotEmpty) {
-      final knownTerms = AcademicCalendar.terms
-          .where(profile.scheduleTerms.contains)
-          .toList(growable: true);
-      final unknownTerms =
-          profile.scheduleTerms
-              .where((term) => !AcademicCalendar.terms.contains(term))
-              .toList(growable: false)
-            ..sort((a, b) => b.compareTo(a));
-      knownTerms.addAll(unknownTerms);
-      final selectedTerm = knownTerms.contains(AcademicCalendar.latestTerm)
-          ? AcademicCalendar.latestTerm
-          : knownTerms.first;
+      final knownTerms = AcademicCalendar.cachedTerms(profile.scheduleTerms);
+      final activeTerms = AcademicCalendar.startedTerms(
+        knownTerms,
+        now: DateTime.now(),
+        semesterStart: settings.semesterStartDate,
+      );
+      // 重新同步数据时，保留仍有缓存的历史学期与手动浏览周。
+      if (!knownTerms.contains(_manualTerm)) _manualTerm = null;
+      final selectedTerm =
+          _manualTerm ?? activeTerms.firstOrNull ?? knownTerms.first;
       setState(() {
         _settings = settings;
         _terms = knownTerms;
         _selectedTerm = selectedTerm;
         _loadedFromCache = true;
-        _cachedAt = profile.savedAt;
+        _termSavedAt = profile.scheduleSavedAt;
       });
       await _loadLocalTerm(selectedTerm);
-      _applySundayAdjustment();
-      // 顺手刷新桌面小组件要读的 JSON（失败静默）。
-      WidgetScheduleStore.writeCurrentSchedule(widget.studentId);
+      if (mounted) {
+        unawaited(
+          WidgetScheduleStore.writeCurrentSchedule(
+            widget.studentId,
+            loadedTerm: _selectedTerm,
+            loadedCourses: _courses,
+          ),
+        );
+      }
       return;
     }
 
@@ -51,6 +60,7 @@ mixin _SchedulePageDataSection on _SchedulePageShared {
         _settings = settings;
         _terms = [legacy.term];
         _selectedTerm = legacy.term;
+        _syncWeek(DateTime.now());
         _courses = legacy.courses
             .map((course) => Map<String, String>.from(course))
             .toList(growable: false);
@@ -61,12 +71,12 @@ mixin _SchedulePageDataSection on _SchedulePageShared {
         _loadedFromCache = true;
         _cachedAt = legacy.savedAt;
       });
-      _applySundayAdjustment();
       return;
     }
 
     setState(() {
       _settings = settings;
+      _syncWeek(DateTime.now());
       _loading = false;
       _emptyMessage = '暂无本地课表，请连接校园网并认证后保存';
     });
@@ -80,10 +90,11 @@ mixin _SchedulePageDataSection on _SchedulePageShared {
         : '暂无课程安排';
   }
 
-
   Future<void> _loadLocalTerm(String term) async {
     setState(() {
       _selectedTerm = term;
+      _cachedAt = _termSavedAt[term];
+      _syncWeek(DateTime.now());
       _loading = true;
       _error = null;
       _emptyMessage = null;
@@ -121,39 +132,4 @@ mixin _SchedulePageDataSection on _SchedulePageShared {
       });
     }
   }
-
-  /// 周日特殊处理：今天若是周日，且本周周日没有课，则自动跳到下一周并提示一次。
-  void _applySundayAdjustment() {
-    if (_settings == null) return;
-    final now = DateTime.now();
-    if (now.weekday != DateTime.sunday) return;
-    final current = _settings!.currentWeek;
-    if (current < 1 || current >= AcademicCalendar.weeksPerAcademicYear) {
-      return;
-    }
-    final sundayHasCourse = _courses.any(
-      (c) =>
-          (c['day'] ?? '') == '周日' &&
-          weekInWeeks(c['weeks'] ?? '', current),
-    );
-    if (sundayHasCourse) return;
-    setState(() => _settings!.currentWeek = current + 1);
-    _saveSettingsAndRefresh();
-    _showSundayPrompt();
-  }
-
-  void _showSundayPrompt() {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          "今日为周日，为您显示下周课表，不要看错了- ̗̀ ෆ( ˶'ᵕ'˶)ෆ ̖́-",
-          style: TextStyle(fontSize: 13),
-        ),
-        duration: Duration(seconds: 5),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
 }

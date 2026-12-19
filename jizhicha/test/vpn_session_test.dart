@@ -40,7 +40,10 @@ void main() {
     });
 
     test('未知错误落到 unknown 且默认可重试', () {
-      expect(classifyVpnError('something totally unexpected'), VpnFailure.unknown);
+      expect(
+        classifyVpnError('something totally unexpected'),
+        VpnFailure.unknown,
+      );
       expect(VpnFailure.unknown.isRetryable, isTrue);
     });
 
@@ -55,6 +58,122 @@ void main() {
     test('每种失败都有非空中文文案', () {
       for (final kind in VpnFailure.values) {
         expect(kind.message.trim(), isNotEmpty, reason: '$kind 缺文案');
+      }
+    });
+  });
+
+  group('Windows 原生连接状态', () {
+    VpnFailure? failure(String stage, [String? error]) =>
+        windowsVpnFailureFromStatus({
+          'connected': false,
+          'stage': stage,
+          'error': ?error,
+        });
+
+    test('路由失败或物理网卡绑定失败时提示检查网络和 TUN 模式', () {
+      expect(failure('route_error'), VpnFailure.gatewayRoute);
+      for (final error in [
+        'no physical IPv4 default route',
+        'tunnel error: no physical IPv4 default route is available for the Gateway',
+        'Gateway route already exists on a different interface',
+        'failed to add Gateway route: internal detail',
+        'failed to bind Gateway socket to physical interface: timed out',
+        'failed to bind Gateway socket to physical address: 192.0.2.5',
+      ]) {
+        expect(failure('sac_error', error), VpnFailure.gatewayRoute);
+        expect(failure('tls_error', error), VpnFailure.gatewayRoute);
+      }
+      final hint = VpnFailure.gatewayRoute.message;
+      expect(hint, contains('如果'));
+      expect(hint, contains('TUN'));
+      expect(hint, isNot(contains('192.0.2.5')));
+      expect(VpnFailure.gatewayRoute.windowsRetryCount, 0);
+    });
+
+    test('认证明确被拒时立即停止，普通认证异常不误报密码错误', () {
+      final refused = failure('sac_error', 'SAC LOGIN rejected (0x020004AB)')!;
+      expect(refused, VpnFailure.badCredentials);
+      expect(refused.windowsRetryCount, 0);
+      expect(refused.isRetryable, isFalse);
+      final other = failure('sac_error', 'network I/O error: private detail')!;
+      expect(other, VpnFailure.gatewayAuthentication);
+      expect(other.message, isNot(contains('private detail')));
+      expect(other.message, isNot(contains('密码')));
+      expect(other.message, isNot(contains('TUN')));
+    });
+
+    test('证书校验失败与一般握手失败或超时分开处理', () {
+      for (final stage in ['sac_error', 'tls_error', 'session_error']) {
+        final cert = failure(
+          stage,
+          'TLS error: Gateway certificate SPKI pin mismatch (received demo-hash)',
+        )!;
+        expect(cert, VpnFailure.gatewayCertificate);
+        expect(cert.message, contains('证书'));
+        expect(cert.message, isNot(contains('demo-hash')));
+        expect(cert.windowsRetryCount, 0);
+        expect(cert.isRetryable, isFalse);
+      }
+      expect(
+        failure('tls_error', 'TLS error: handshake failed'),
+        VpnFailure.secureChannel,
+      );
+      expect(
+        failure('tls_error', 'Gateway TLS handshake timed out'),
+        VpnFailure.gatewayTimeout,
+      );
+      expect(
+        failure('sac_error', 'Gateway authentication timed out'),
+        VpnFailure.gatewayTimeout,
+      );
+      expect(VpnFailure.gatewayTimeout.windowsRetryCount, 1);
+    });
+
+    test('区分组件缺失、网卡配置失败与可重试的网卡忙', () {
+      expect(failure('ffi_error'), VpnFailure.acceleratorUnavailable);
+      expect(
+        failure('adapter_error', '找不到 wintun.dll'),
+        VpnFailure.acceleratorUnavailable,
+      );
+      expect(failure('adapter_error'), VpnFailure.adapterSetup);
+      final busy = failure('adapter_error', 'WintunStartSession failed')!;
+      expect(busy, VpnFailure.adapterBusy);
+      expect(busy.windowsRetryCount, 2);
+    });
+
+    test('已连接和非终态不提前报错，未知终态不泄露原始错误', () {
+      expect(failure('sac'), isNull);
+      expect(
+        windowsVpnFailureFromStatus({
+          'connected': true,
+          'stage': 'heartbeat_error',
+          'error': 'heartbeat timed out',
+        }),
+        isNull,
+      );
+      expect(failure('tunnel_stopped'), VpnFailure.tunnelStopped);
+      expect(failure('session_error'), VpnFailure.gatewaySession);
+      expect(failure('nc_error'), VpnFailure.gatewaySession);
+      final unknown = failure('unexpected_error', 'private detail')!;
+      expect(unknown, VpnFailure.unknown);
+      expect(unknown.message, isNot(contains('private detail')));
+    });
+
+    test('原生失败经连接状态机传递时保留枚举，不再按文案分类', () async {
+      for (final kind in VpnFailure.values) {
+        final launcher = _FakeLauncher(connectError: kind);
+        final session = VpnSession(
+          probe: ({required timeout}) async => true,
+          launcher: launcher,
+        );
+        expect(
+          await session.connect(username: 'demo', password: 'demo'),
+          isFalse,
+        );
+        expect(session.phase, VpnPhase.failed);
+        expect(session.failure, kind);
+        expect(session.progress, isNull);
+        session.dispose();
       }
     });
   });
@@ -147,7 +266,9 @@ void main() {
     });
 
     test('连接中再次 connect 会被忽略（防重复点击）', () async {
-      final launcher = _FakeLauncher(connectDelay: const Duration(milliseconds: 80));
+      final launcher = _FakeLauncher(
+        connectDelay: const Duration(milliseconds: 80),
+      );
       final session = VpnSession(
         probe: ({required timeout}) async => true,
         launcher: launcher,
@@ -173,11 +294,7 @@ void main() {
 
       // bug 版本里探测失败会调 `_launcher.disconnect()` 把好隧道拆掉，
       // 用户看到"加速器已连接，但教务服务器无响应，请重试"且再也连不上。
-      expect(
-        launcher.disconnectCalls,
-        0,
-        reason: '探测失败不该拆掉已经建好的隧道',
-      );
+      expect(launcher.disconnectCalls, 0, reason: '探测失败不该拆掉已经建好的隧道');
     });
 
     test('探测失败后仍是 tunnelUp，后续 recheck 能提升为 online', () async {
@@ -432,7 +549,7 @@ class _FakeLauncher implements CampusVpnLauncherAdapter {
     this.connectDelay,
   }) : _status = status ?? {'connected': false};
 
-  final String? connectError;
+  final Object? connectError;
   final String? statusError;
   final Duration? connectDelay;
   Map<String, dynamic> _status;

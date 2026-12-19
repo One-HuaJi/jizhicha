@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
-import 'campus_map_controller.dart';
 import 'campus_map_page.dart';
+import 'campus_repair.dart';
 import 'fitness.dart';
 import 'zongce_page.dart';
 
@@ -19,80 +19,112 @@ void _showComingSoon(BuildContext context) {
   final messenger = ScaffoldMessenger.of(context);
   messenger.hideCurrentSnackBar();
   messenger.showSnackBar(
-    const SnackBar(
-      content: Text('暂未开放，敬请期待'),
-      duration: Duration(seconds: 1),
-    ),
+    const SnackBar(content: Text('暂未开放'), duration: Duration(seconds: 1)),
   );
 }
 
-/// 更多工具页：体测计算器 + 后续规划中的实用工具入口。
-class MorePage extends StatefulWidget {
+class MorePage extends StatelessWidget {
   const MorePage({super.key});
 
   @override
-  State<MorePage> createState() => _MorePageState();
-}
-
-class _MorePageState extends State<MorePage> {
-  @override
-  void initState() {
-    super.initState();
-    // 「更多」是进入校园地图的**唯一**入口，用户进来后通常还要找一下才点地图。
-    // 趁这几秒在后台把地图 WebView 建好、请求发出去，点进去时往往已经画完；
-    // 没有 WebView 平台实现（Windows / 单测）时 prewarm 内部会直接返回。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      CampusMapController.instance.prewarm(campusMapUrl);
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    const chevron = SizedBox.square(
+      dimension: 48,
+      child: Icon(Icons.chevron_right),
+    );
+    final items = <Widget>[
+      ListTile(
+        leading: const Icon(Icons.fitness_center),
+        title: const Text('体测计算器'),
+        subtitle: const Text('国家学生体质健康标准评分'),
+        trailing: chevron,
+        onTap: () => Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => const FitnessPage())),
+      ),
+      ListTile(
+        leading: const Icon(Icons.assessment_outlined),
+        title: const Text('综测计算器'),
+        subtitle: const Text('五育加减分自评，导出 Word 自评表'),
+        trailing: chevron,
+        onTap: () => Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => const ZongcePage())),
+      ),
+      ListTile(
+        leading: const Icon(Icons.bolt_outlined),
+        title: const Text('抢课'),
+        subtitle: const Text('教务抢课助手'),
+        trailing: SizedBox.square(
+          dimension: 48,
+          child: Icon(
+            Icons.lock_outline,
+            size: 20,
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+        onTap: () => _showComingSoon(context),
+      ),
+      ListTile(
+        leading: const Icon(Icons.map_outlined),
+        title: const Text('校园地图'),
+        subtitle: const Text('查找地点、楼层和门牌'),
+        trailing: chevron,
+        onTap: () => Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => const CampusMapPage())),
+      ),
+      const CampusRepairTile(),
+    ];
     return Scaffold(
       appBar: AppBar(title: const Text('更多')),
-      body: ListView(
-        children: [
-          ListTile(
-            leading: const Icon(Icons.fitness_center),
-            title: const Text('体测计算器'),
-            subtitle: const Text('国家学生体质健康标准评分'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const FitnessPage()),
+      body: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: ListTileTheme.merge(
+              contentPadding: const EdgeInsetsDirectional.only(
+                start: 16,
+                end: 4,
+              ),
+              horizontalTitleGap: 12,
+              minLeadingWidth: 28,
+              minVerticalPadding: 12,
+              iconColor: colorScheme.primary,
+              titleTextStyle: theme.textTheme.titleMedium?.copyWith(
+                color: colorScheme.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
+              subtitleTextStyle: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+              child: ListView(
+                padding: const EdgeInsets.all(12),
+                children: [
+                  Card(
+                    clipBehavior: Clip.antiAlias,
+                    margin: EdgeInsets.zero,
+                    elevation: 0,
+                    color: colorScheme.surfaceContainerLow,
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < items.length; i++) ...[
+                          if (i > 0)
+                            const Divider(height: 1, indent: 56, endIndent: 16),
+                          items[i],
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-          const Divider(height: 1),
-          ListTile(
-            leading: const Icon(Icons.assessment_outlined),
-            title: const Text('综测计算器'),
-            subtitle: const Text('五育加减分自评，导出 Word 自评表'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const ZongcePage()),
-            ),
-          ),
-          const Divider(height: 1),
-          ListTile(
-            leading: const Icon(Icons.bolt),
-            title: const Text('抢课'),
-            subtitle: const Text('教务抢课助手'),
-            trailing: Icon(
-              Icons.lock_outline,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            onTap: () => _showComingSoon(context),
-          ),
-          ListTile(
-            leading: const Icon(Icons.map_outlined),
-            title: const Text('校园地图'),
-            subtitle: const Text('校内楼栋与地点分布'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const CampusMapPage()),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -45,16 +45,10 @@ class ScheduleCellLayout {
   static EdgeInsets? blockMargin(ScheduleCellFill fill) =>
       fill == ScheduleCellFill.filled ? null : const EdgeInsets.only(bottom: 2);
 
-  /// 课块**内部文字**的内边距：横向固定，纵向在 pure（窄屏横屏）下压到 3。
-  ///
-  /// ⚠️ 刻意与底色形状设置**无关**：形状只决定"底色铺不铺满"，文字那圈呼吸位
-  /// 两种模式下完全一样。
-  static EdgeInsets textPaddingFor({required bool pure}) =>
-      pure ? textPaddingPure : textPaddingNormal;
-
-  // 2026-11-02 横向由 7/6 收紧到 5/5：7 天并列时课块文字区只有约 32
-  // 逻辑像素宽，这 4px 换来约 +12% 的每行字数（课名 3.2 -> 3.6 字/行）。
-  // 纵向不变，"文字不贴边"的呼吸位仍然保留。
-  static const EdgeInsets textPaddingNormal = EdgeInsets.fromLTRB(5, 6, 5, 6);
-  static const EdgeInsets textPaddingPure = EdgeInsets.fromLTRB(7, 3, 6, 3);
+  /// 七天并排时将左右留白让给课程文字。只在确实矮的格子里收紧上下间距。
+  static EdgeInsets coursePadding({required double width, double? height}) =>
+      EdgeInsets.symmetric(
+        horizontal: width < 64 ? 2 : 5,
+        vertical: height == null || height >= 110 ? 6 : (height < 52 ? 2 : 3),
+      );
 }

@@ -76,10 +76,7 @@ class _AcademicPickDialogState extends State<_AcademicPickDialog> {
             ),
             const SizedBox(height: 6),
             Text(
-              // 这里是普通 Text，不支持 Markdown；写 **粗体** 会原样显示出星号。
-              '细则要求排除体育课、网络通识课、公共选修课、等级课程。'
-              '已自动判断并预勾选，请核对下面的列表——'
-              '判断依据是课程名与课程性质，可能与学院口径不同。',
+              '请核对已勾选的课程，排除体育课、网络通识课、公共选修课和等级课程。',
               style: TextStyle(
                 fontSize: 11,
                 height: 1.5,

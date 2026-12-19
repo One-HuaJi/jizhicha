@@ -14,6 +14,9 @@ class OfflineSyncResult {
   final bool schedulesSkipped;
   final bool schedulesFetchedAll;
   final bool gradesFetchedAll;
+  final String? savedScheduleTerm;
+  final String? savedGradeTerm;
+  final int emptyScheduleCount;
 
   const OfflineSyncResult({
     required this.savedTermCount,
@@ -25,7 +28,47 @@ class OfflineSyncResult {
     required this.schedulesSkipped,
     this.schedulesFetchedAll = false,
     this.gradesFetchedAll = false,
+    this.savedScheduleTerm,
+    this.savedGradeTerm,
+    this.emptyScheduleCount = 0,
   });
+
+  String get scheduleMessage {
+    if (schedulesSkipped) return '使用已保存的课表';
+    if (!schedulesUpdated) {
+      return failedTerms.isEmpty ? '暂无已发布课表' : '课表更新失败，请稍后重试';
+    }
+    final result = schedulesFetchedAll
+        ? '已更新 $savedTermCount 个学期课表'
+        : '已更新 ${savedScheduleTerm ?? '最新一期'} 课表';
+    return [
+      result,
+      if (failedTerms.isNotEmpty) '${failedTerms.length} 个学期失败',
+      if (schedulesFetchedAll && emptyScheduleCount > 0)
+        '$emptyScheduleCount 个学期暂无课表',
+    ].join('，');
+  }
+
+  String get gradeMessage {
+    if (!gradesUpdated) {
+      return failedGradeTerms.isEmpty ? '本次未更新成绩' : '成绩更新失败，请稍后重试';
+    }
+    final scope = gradesFetchedAll
+        ? (failedGradeTerms.isEmpty ? '全部学期' : '部分学期')
+        : savedGradeTerm ?? '最新学期';
+    final result = gradeCount == 0
+        ? '$scope暂无成绩'
+        : '已更新$scope成绩（$gradeCount 条）';
+    return failedGradeTerms.isEmpty
+        ? result
+        : '$result，${failedGradeTerms.length} 个学期失败';
+  }
+
+  String message({required bool schedules, required bool grades}) => [
+    if (schedules && !schedulesSkipped) scheduleMessage,
+    if (grades) gradeMessage,
+    if (schedulesSkipped && !grades) scheduleMessage,
+  ].join('；');
 }
 
 /// 教务认证成功后同步离线数据。
@@ -46,10 +89,14 @@ Future<OfflineSyncResult> syncOfflineUserData({
   String? scheduleTerm,
   String? gradeTerm,
   bool syncGrades = true,
+  JwxtClient? client,
+  DataSyncCooldownController? cooldown,
 }) async {
-  final client = JwxtClient();
+  client ??= JwxtClient();
+  cooldown ??= dataSyncCooldown;
   final htmlByTerm = <String, String>{};
   final failedTerms = <String>[];
+  var emptyScheduleCount = 0;
   final terms = AcademicCalendar.terms;
   final hadScheduleBefore = await _hasLocalSchedule(studentId);
   final hadGradesBefore = await _hasLocalGrades(studentId);
@@ -82,13 +129,13 @@ Future<OfflineSyncResult> syncOfflineUserData({
     if (shouldSyncSchedules) SyncResource.schedule,
     if (syncGrades) SyncResource.grade,
   ];
-  if (!dataSyncCooldown.tryStartAll(resourcesToSync)) {
+  if (!cooldown.tryStartAll(resourcesToSync)) {
     final blocked = resourcesToSync.firstWhere(
-      dataSyncCooldown.isCooling,
+      cooldown.isCooling,
       orElse: () => SyncResource.schedule,
     );
     final label = blocked == SyncResource.schedule ? '课表' : '成绩';
-    throw '$label更新冷却中，还需 ${dataSyncCooldown.remainingText(blocked)} 后重试';
+    throw '$label更新冷却中，还需 ${cooldown.remainingText(blocked)} 后重试';
   }
 
   if (shouldSyncSchedules) {
@@ -108,6 +155,7 @@ Future<OfflineSyncResult> syncOfflineUserData({
         if (html.trim().isEmpty) throw '课表响应为空';
         if (parseScheduleHtml(html).isEmpty) {
           // 空表通常表示该学期尚未发布；继续尝试第二新学期。
+          emptyScheduleCount++;
           continue;
         }
         htmlByTerm[term] = html;
@@ -145,36 +193,35 @@ Future<OfflineSyncResult> syncOfflineUserData({
       successfulTerms: [],
     );
   }
-  if (htmlByTerm.isEmpty &&
-      gradeResult.successfulTerms.isEmpty &&
-      !hadScheduleBefore &&
-      !hadGradesBefore) {
-    throw '教务认证成功，但未能获取可保存的课表或成绩，请稍后重新连接更新';
-  }
-
-  if (htmlByTerm.isNotEmpty || gradeResult.successfulTerms.isNotEmpty) {
+  final savedGrades = gradeResult.successfulTerms.toSet()
+    ..removeAll(gradeResult.failedTerms);
+  if (htmlByTerm.isNotEmpty || savedGrades.isNotEmpty) {
     onProgress?.call('正在写入本地离线主页…');
+    await UserDataCacheStore.saveSnapshot(
+      studentId: studentId,
+      scheduleHtmlByTerm: htmlByTerm,
+      grades: gradeResult.grades,
+      // “全部学期”仅指校历中仍可查询的学期，不能覆盖更早的本地归档。
+      replaceGrades: false,
+      replaceGradeTerms: savedGrades,
+    );
+    if (htmlByTerm.isNotEmpty) {
+      await WidgetScheduleStore.writeCurrentSchedule(studentId);
+    }
   }
-  await UserDataCacheStore.saveSnapshot(
-    studentId: studentId,
-    scheduleHtmlByTerm: htmlByTerm,
-    grades: gradeResult.grades,
-    replaceGrades: syncGrades && gradesFetchedAll && gradeResult.isComplete,
-    replaceGradeTerms: gradeResult.successfulTerms,
-    replaceSchedules: false,
-  );
-  // 同步完课表后，顺手刷新桌面小组件要读的 JSON（失败静默）。
-  await WidgetScheduleStore.writeCurrentSchedule(studentId);
   return OfflineSyncResult(
     savedTermCount: htmlByTerm.length,
     gradeCount: gradeResult.grades.length,
     failedTerms: failedTerms,
     failedGradeTerms: gradeResult.failedTerms,
-    gradesUpdated: syncGrades && gradeResult.isComplete,
+    gradesUpdated: savedGrades.isNotEmpty,
     schedulesUpdated: htmlByTerm.isNotEmpty,
     schedulesSkipped: syncSchedules && !shouldSyncSchedules,
     schedulesFetchedAll: schedulesFetchedAll,
     gradesFetchedAll: gradesFetchedAll,
+    savedScheduleTerm: htmlByTerm.keys.firstOrNull,
+    savedGradeTerm: savedGrades.firstOrNull,
+    emptyScheduleCount: emptyScheduleCount,
   );
 }
 

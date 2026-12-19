@@ -50,3 +50,4 @@
 *.docx     binary
 *.xlsx     binary
 *.zip      binary
+*.gz       binary

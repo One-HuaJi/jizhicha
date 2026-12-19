@@ -198,13 +198,41 @@ class CachedUserData {
   final DateTime savedAt;
   final List<String> scheduleTerms;
   final bool hasGrades;
+  final Map<String, DateTime> scheduleSavedAt;
+  final Map<String, DateTime> gradeSavedAt;
+  final DateTime? legacyGradeSavedAt;
 
   const CachedUserData({
     required this.studentId,
     required this.savedAt,
     required this.scheduleTerms,
     required this.hasGrades,
+    this.scheduleSavedAt = const {},
+    this.gradeSavedAt = const {},
+    this.legacyGradeSavedAt,
   });
+
+  DateTime? gradeTimeFor(String? term) {
+    if (!hasGrades) return null;
+    if (term != null) return gradeSavedAt[term] ?? legacyGradeSavedAt;
+    DateTime? latest = legacyGradeSavedAt;
+    for (final time in gradeSavedAt.values) {
+      if (latest == null || time.isAfter(latest)) latest = time;
+    }
+    return latest;
+  }
+
+  static Map<String, DateTime> _parseTimes(Object? values) {
+    final result = <String, DateTime>{};
+    if (values is Map) {
+      for (final entry in values.entries) {
+        final term = entry.key.toString().trim();
+        final time = DateTime.tryParse(entry.value.toString());
+        if (term.isNotEmpty && time != null) result[term] = time;
+      }
+    }
+    return result;
+  }
 
   static CachedUserData? fromJson(Object? value) {
     if (value is! Map) return null;
@@ -217,13 +245,26 @@ class CachedUserData {
               .where((term) => term.isNotEmpty)
               .toList(growable: false)
         : const <String>[];
+    final saved = DateTime.tryParse(value['savedAt']?.toString() ?? '');
+    final schedules = _parseTimes(value['scheduleSavedAt']);
+    final grades = _parseTimes(value['gradeSavedAt']);
+    // 旧索引只有共用时间；迁移时固定旧值，不再跟随另一类数据的写入变化。
+    if (value['scheduleSavedAt'] == null && saved != null) {
+      for (final term in terms) {
+        schedules[term] = saved;
+      }
+    }
     return CachedUserData(
       studentId: studentId,
-      savedAt:
-          DateTime.tryParse(value['savedAt']?.toString() ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0),
+      savedAt: saved ?? DateTime.fromMillisecondsSinceEpoch(0),
       scheduleTerms: terms,
       hasGrades: value['hasGrades'] == true,
+      scheduleSavedAt: schedules,
+      gradeSavedAt: grades,
+      legacyGradeSavedAt:
+          value['gradeSavedAt'] == null && value['hasGrades'] == true
+          ? saved
+          : DateTime.tryParse(value['legacyGradeSavedAt']?.toString() ?? ''),
     );
   }
 }
@@ -245,7 +286,8 @@ class UserDataCacheStore {
   static const _rootFolderName = 'jizhicha_offline';
   static const _profileFileName = 'profile.json';
   static const _gradesFileName = 'grades.json';
-  static const _schemaVersion = 1;
+  static const _schemaVersion = 2;
+  static Future<void> _saving = Future.value();
 
   static String _safeName(String value) =>
       base64Url.encode(utf8.encode(value.trim())).replaceAll('=', '');
@@ -340,7 +382,10 @@ class UserDataCacheStore {
     }
   }
 
-  static Future<CachedUserData?> loadProfile(String studentId) async {
+  static Future<CachedUserData?> loadProfile(
+    String studentId, {
+    bool strict = false,
+  }) async {
     final normalized = studentId.trim();
     if (normalized.isEmpty) return null;
     try {
@@ -350,8 +395,15 @@ class UserDataCacheStore {
       );
       final readable = await _readableFile(profile);
       if (readable == null) return null;
-      return CachedUserData.fromJson(jsonDecode(await readable.readAsString()));
+      final result = CachedUserData.fromJson(
+        jsonDecode(await readable.readAsString()),
+      );
+      if (result == null || result.studentId != normalized) {
+        throw const FormatException('无效的本地数据索引');
+      }
+      return result;
     } catch (_) {
+      if (strict) rethrow;
       return null;
     }
   }
@@ -373,7 +425,11 @@ class UserDataCacheStore {
     }
   }
 
-  static Future<List<Map<String, String>>> loadGrades(String studentId) async {
+  static Future<List<Map<String, String>>> loadGrades(
+    String studentId, {
+    bool strict = false,
+    bool expectFile = false,
+  }) async {
     final normalized = studentId.trim();
     if (normalized.isEmpty) return const [];
     try {
@@ -382,12 +438,18 @@ class UserDataCacheStore {
         '${account.path}${Platform.pathSeparator}$_gradesFileName',
       );
       final readable = await _readableFile(file);
-      if (readable == null) return const [];
+      if (readable == null) {
+        if (expectFile) throw FileSystemException('本地成绩文件不存在', file.path);
+        return const [];
+      }
       final decoded = jsonDecode(await readable.readAsString());
-      if (decoded is! List) return const [];
+      if (decoded is! List) throw const FormatException('成绩文件格式错误');
       final grades = <Map<String, String>>[];
       for (final rawGrade in decoded) {
-        if (rawGrade is! Map) continue;
+        if (rawGrade is! Map || rawGrade.isEmpty) {
+          if (strict) throw const FormatException('成绩记录格式错误');
+          continue;
+        }
         final grade = <String, String>{};
         rawGrade.forEach((key, value) {
           if (value != null) grade[key.toString()] = value.toString();
@@ -396,6 +458,7 @@ class UserDataCacheStore {
       }
       return grades;
     } catch (_) {
+      if (strict) rethrow;
       return const [];
     }
   }
@@ -409,10 +472,47 @@ class UserDataCacheStore {
     required bool replaceGrades,
     Iterable<String> replaceGradeTerms = const [],
     bool replaceSchedules = false,
-  }) async {
+  }) {
     final normalized = studentId.trim();
-    if (normalized.isEmpty) return;
+    final gradesToReplace = replaceGradeTerms
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final schedulesToSave = {
+      for (final entry in scheduleHtmlByTerm.entries)
+        if (entry.key.trim().isNotEmpty && entry.value.trim().isNotEmpty)
+          entry.key.trim(): entry.value,
+    };
+    if (normalized.isEmpty ||
+        (schedulesToSave.isEmpty &&
+            gradesToReplace.isEmpty &&
+            !replaceGrades)) {
+      return Future.value();
+    }
 
+    // 课表和成绩可同时刷新，共用的 profile 必须串行合并，避免后写者覆盖先写者。
+    final save = _saving.then(
+      (_) => _saveSnapshot(
+        normalized,
+        schedulesToSave,
+        grades,
+        replaceGrades,
+        gradesToReplace,
+        replaceSchedules,
+      ),
+    );
+    _saving = save.catchError((Object _) {});
+    return save;
+  }
+
+  static Future<void> _saveSnapshot(
+    String normalized,
+    Map<String, String> scheduleHtmlByTerm,
+    List<Map<String, String>> grades,
+    bool replaceGrades,
+    Set<String> replaceGradeTerms,
+    bool replaceSchedules,
+  ) async {
     final account = await _accountDirectory(normalized);
     if (!await account.exists()) await account.create(recursive: true);
     final schedules = Directory(
@@ -420,7 +520,35 @@ class UserDataCacheStore {
     );
     if (!await schedules.exists()) await schedules.create(recursive: true);
 
-    final previous = await loadProfile(normalized);
+    final previous = await loadProfile(normalized, strict: true);
+    final gradesFile = File(
+      '${account.path}${Platform.pathSeparator}$_gradesFileName',
+    );
+    var hasGrades =
+        previous?.hasGrades == true || await _readableFile(gradesFile) != null;
+    // 先完成增量合并，旧成绩损坏时不能让课表进入新版本、索引却停留在旧版本。
+    String? gradeContents;
+    if (replaceGrades) {
+      gradeContents = jsonEncode(grades);
+    } else if (replaceGradeTerms.isNotEmpty) {
+      final previousGrades = await loadGrades(
+        normalized,
+        strict: true,
+        expectFile: hasGrades,
+      );
+      gradeContents = jsonEncode(
+        mergeGradesByTerms(
+          previous: previousGrades,
+          fetched: grades,
+          replacedTerms: replaceGradeTerms,
+        ),
+      );
+    }
+    final now = DateTime.now();
+    final scheduleTimes = <String, DateTime>{...?previous?.scheduleSavedAt};
+    final gradeTimes = <String, DateTime>{
+      if (!replaceGrades) ...?previous?.gradeSavedAt,
+    };
     final terms = <String>{...?previous?.scheduleTerms};
     for (final entry in scheduleHtmlByTerm.entries) {
       final term = entry.key.trim();
@@ -430,6 +558,7 @@ class UserDataCacheStore {
       );
       await _writeRecoverably(file, entry.value);
       terms.add(term);
+      scheduleTimes[term] = now;
     }
 
     // 新的同步策略只保留最新一期已经发布的课表。先把新文件写成功，
@@ -458,36 +587,23 @@ class UserDataCacheStore {
       terms
         ..clear()
         ..addAll(keepTerms);
+      scheduleTimes.removeWhere((term, _) => !keepTerms.contains(term));
     }
 
-    final gradesFile = File(
-      '${account.path}${Platform.pathSeparator}$_gradesFileName',
-    );
-    var hasGrades = previous?.hasGrades == true;
-    if (!hasGrades && await _readableFile(gradesFile) != null) {
+    if (gradeContents != null) {
+      await _writeRecoverably(gradesFile, gradeContents);
       hasGrades = true;
     }
+
     if (replaceGrades) {
-      await _writeRecoverably(
-        gradesFile,
-        jsonEncode(
-          grades
-              .map((grade) => Map<String, String>.from(grade))
-              .toList(growable: false),
-        ),
+      replaceGradeTerms.addAll(
+        grades.map((g) => g['term']?.trim() ?? '').where((e) => e.isNotEmpty),
       );
-      hasGrades = true;
-    } else if (replaceGradeTerms.isNotEmpty) {
-      final previousGrades = await loadGrades(normalized);
-      final mergedGrades = mergeGradesByTerms(
-        previous: previousGrades,
-        fetched: grades,
-        replacedTerms: replaceGradeTerms,
-      );
-      await _writeRecoverably(gradesFile, jsonEncode(mergedGrades));
-      hasGrades = true;
     }
-
+    for (final term in replaceGradeTerms) {
+      gradeTimes[term] = now;
+    }
+    final legacyGradeTime = replaceGrades ? null : previous?.legacyGradeSavedAt;
     final profile = File(
       '${account.path}${Platform.pathSeparator}$_profileFileName',
     );
@@ -496,7 +612,15 @@ class UserDataCacheStore {
       jsonEncode({
         '_v': _schemaVersion,
         'studentId': normalized,
-        'savedAt': DateTime.now().toIso8601String(),
+        'savedAt': now.toIso8601String(),
+        'scheduleSavedAt': scheduleTimes.map(
+          (term, time) => MapEntry(term, time.toIso8601String()),
+        ),
+        'gradeSavedAt': gradeTimes.map(
+          (term, time) => MapEntry(term, time.toIso8601String()),
+        ),
+        if (legacyGradeTime != null)
+          'legacyGradeSavedAt': legacyGradeTime.toIso8601String(),
         'scheduleTerms': terms.toList(growable: false),
         'hasGrades': hasGrades,
       }),

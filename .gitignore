@@ -36,6 +36,7 @@ jizhicha-output/
 **/HANDOFF.md
 **/PROGRESS.md
 /release/
+.dsh/
 
 # 内部工作文档（AI 交接、设计评审、排查记录）——只留本地，不上公开仓库
 # 对外文档放 docs/（会被提交）；内部文档一律放 docs/internal/
@@ -54,3 +55,23 @@ _*
 *.env
 *.p12
 *.pfx
+
+# 调试时即使把应用数据放在项目目录，也不提交个人缓存、照片或导出文件。
+jizhicha_offline/
+screen/
+zongce_proofs/
+jizhicha_schedule_*
+jizhicha_settings.json
+jizhicha_campus_keep_alive.json
+jizhicha_privacy.enabled
+widget_schedule.json
+widget_settings.json
+zongce_form.json
+fitness_latest_result.json
+schedule_background.jpg
+schedule_background.jpeg
+schedule_background.png
+schedule_background.webp
+schedule_background.bmp
+schedule_background.gif
+综测加减分自评表*.docx

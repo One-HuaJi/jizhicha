@@ -1448,6 +1448,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tun2",
+ "windows-sys 0.61.2",
  "x509-cert",
  "zeroize",
 ]

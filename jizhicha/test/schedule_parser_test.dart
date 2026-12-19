@@ -119,6 +119,57 @@ void main() {
     const header =
         '<tr><th>节次</th><th>周一</th><th>周二</th><th>周三</th><th>周四</th><th>周五</th><th>周六</th><th>周日</th></tr>';
 
+    test('课表逐格合并同名双卡，补读隐藏详情的教室、教师和周次', () {
+      const html = '''
+        <table id="kbtable">
+          $header
+          <tr><td>第一大节</td>
+            <td>
+              <div class="kbcontent1">示例课程</div>
+              <div class="kbcontent" style="display: none">
+                示例课程<br><font title="教师">张三</font>
+                <span title="教室"><b>甲区</b></span>
+                <font title="周次（节次）">1-4，7周[01-02节]</font>
+              </div>
+            </td>
+            <td>
+              <div class="kbcontent1">示例课程<br><font title="周次">1-4,7周</font></div>
+              <div class="kbcontent">示例课程<br><font title="教师">李四</font>
+                <font title="上课地点">乙区</font><font title="周次">1-4，7周</font>
+              </div>
+            </td>
+            <td><div class="kbcontent" style="display:none">旧版课程<br>
+              <font title="教室">丙区</font></div></td>
+            <td></td><td></td><td></td><td></td>
+          </tr>
+        </table>
+      ''';
+      final courses = parseScheduleHtml(html);
+      expect(courses.map((c) => c['room']), ['甲区', '乙区', '丙区']);
+      expect(courses.map((c) => c['teacher']), ['张三', '李四', '']);
+      expect(courses.first['weeks'], '1-4，7周[01-02节]');
+      expect(courses[1]['weeks'], '1-4,7周');
+    });
+
+    test('同格重名课程按周次配对，详情顺序可与名称卡不同', () {
+      const html = '''
+        <table id="timetable">
+          $header
+          <tr><td>第一大节</td><td>
+            <div class="kbcontent1">示例课程<br><font title="周次">1-4周</font>
+              -----<br>示例课程<br><font title="周次">5-8周</font></div>
+            <div class="kbcontent" style="display:none">示例课程<br>
+              <font title="周次(节次)">5-8(周)[01-02节]</font><font title="教室">乙区</font>
+              -----<br>示例课程<br>
+              <font title="周次(节次)">1-4(周)[01-02节]</font><font title="教室">甲区</font>
+            </div>
+          </td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+        </table>
+      ''';
+      final courses = parseScheduleHtml(html);
+      expect(courses.map((c) => c['room']), ['甲区', '乙区']);
+    });
+
     test('节次列 rowspan 合并：续行只有 7 格也能解析', () {
       // 第一行 8 格（含时间格）；第二行被 rowspan 合并，只有 7 格（无时间格）。
       final html =
@@ -303,6 +354,19 @@ void main() {
   });
 
   group('weekInWeeks 按周筛选', () {
+    test('中文周次分隔符、节次及单双周筛选沿用同一套解析', () {
+      const weeks = '第1至第5周（单周），8～12双周、15周【01-02节】';
+      expect(
+        [for (var w = 1; w <= 20; w++) if (weekInWeeks(weeks, w)) w],
+        [1, 3, 5, 8, 10, 12, 15],
+      );
+      expect(
+        weekSpansOverlap(parseWeekSpans('1-16(单周)'), parseWeekSpans('1-16(双周)')),
+        isFalse,
+      );
+      expect(parseWeekSpans('0-3，8-4，未知，999999999'), isEmpty);
+    });
+
     test('第5周命中 1-10(周)，不命中 11-12(周)', () {
       expect(weekInWeeks('1-10(周)', 5), isTrue);
       expect(weekInWeeks('11-12(周)', 5), isFalse);

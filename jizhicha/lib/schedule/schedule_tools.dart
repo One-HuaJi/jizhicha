@@ -1,12 +1,16 @@
 // 课表页职责：学期/周次/更新范围等课表操作区与手动保存课表入口。
 part of 'schedule_page.dart';
 
-mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection {
+typedef _ScheduleToolAction = Future<void> Function();
+
+mixin _ScheduleToolsSection
+    on _SchedulePageDataSection, _ScheduleExportSection {
   /// 自动认证教务系统是否正在进行。
   ///
   /// `_loading` 要等认证成功之后才置位，所以自动认证这段时间必须另有一个标记
   /// 来挡连点：否则两次并发登录会连着打学校网关，有风控风险。
   bool _educationAutoLoginBusy = false;
+  bool get _toolsBusy => _loading || _educationAutoLoginBusy;
 
   List<String> _scheduleUpdateTerms() {
     final terms = <String>{...AcademicCalendar.terms, ..._terms}.toList();
@@ -21,8 +25,8 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
     return terms;
   }
 
-
   Future<void> _openManualScheduleSave() async {
+    if (widget.preview || _toolsBusy) return;
     final remaining = dataSyncCooldown.remaining(SyncResource.schedule);
     if (remaining > Duration.zero) {
       showSyncCooldownMessage(SyncResource.schedule);
@@ -40,12 +44,12 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
     // 需求 3：刷新课表时才认证教务系统，而且先试一次**静默的自动认证**
     // （本机保存的凭据 + 本机 OCR 识别验证码）。成功就继续原来的同步流程，
     // 用户完全无感；只有确实做不到时才跳手动认证页，并把原因带过去。
-    if (_educationAutoLoginBusy) return;
-    _educationAutoLoginBusy = true;
+    setState(() => _educationAutoLoginBusy = true);
     var sessionReady = false;
     String? autoLoginNotice;
     try {
       sessionReady = await canReuseEducationSession();
+      if (!mounted) return;
       if (!sessionReady) {
         final result = await tryAutoEducationLogin(studentId: widget.studentId);
         switch (result) {
@@ -55,8 +59,10 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
             autoLoginNotice = message;
         }
       }
+    } catch (_) {
+      autoLoginNotice = '自动登录未完成，请手动登录教务系统';
     } finally {
-      _educationAutoLoginBusy = false;
+      if (mounted) setState(() => _educationAutoLoginBusy = false);
     }
 
     if (sessionReady) {
@@ -74,33 +80,31 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
           fetchAllSchedules: fetchAll,
           scheduleTerm: term,
           syncGrades: false,
-          onProgress: (message) {
-            if (mounted) setState(() => _emptyMessage = message);
-          },
         );
-        await _initialize();
+        if (!mounted) return;
+        if (result.schedulesUpdated) await _initialize();
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                result.schedulesFetchedAll
-                    ? '已保存 ${result.savedTermCount} 个学期课表'
-                    : term == null
-                    ? '已更新最新一期课表'
-                    : '已更新 $term 课表',
-              ),
-            ),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(result.scheduleMessage)));
         }
-      } catch (error) {
-        if (mounted) setState(() => _error = '$error');
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('课表更新失败，请稍后重试')));
+        }
       } finally {
         if (mounted) setState(() => _loading = false);
       }
       return;
     }
 
-    if (!mounted) return;
+    if (!mounted ||
+        ModalRoute.isCurrentOf(context) == false ||
+        !TickerMode.getValuesNotifier(context).value.enabled) {
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => VpnSetupPage(
@@ -122,9 +126,19 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
     }
   }
 
+  Future<void> _switchScheduleTerm(String term) async {
+    if (!mounted ||
+        _toolsBusy ||
+        term == _selectedTerm ||
+        !_terms.contains(term)) {
+      return;
+    }
+    _manualTerm = term;
+    await _loadLocalTerm(term);
+  }
 
-  Widget _buildScheduleTermSelector({bool embedded = false}) {
-    final selector = DropdownButtonFormField<String>(
+  Widget _buildScheduleTermSelector({ValueChanged<String>? onSelected}) {
+    return DropdownButtonFormField<String>(
       key: ValueKey(_selectedTerm),
       decoration: const InputDecoration(
         labelText: '查看学期',
@@ -135,144 +149,29 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
         contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       ),
       initialValue: _terms.contains(_selectedTerm) ? _selectedTerm : null,
+      disabledHint: _terms.isEmpty ? const Text('暂无本地课表') : null,
       isExpanded: true,
-      items: _terms
-          .map(
-            (term) => DropdownMenuItem(
-              value: term,
-              child: Text(
-                term,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12),
-              ),
+      items: [
+        for (final term in _terms)
+          DropdownMenuItem(
+            value: term,
+            child: Text(
+              term,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
             ),
-          )
-          .toList(),
-      onChanged: _loading
+          ),
+      ],
+      onChanged: _toolsBusy || _terms.isEmpty
           ? null
           : (value) {
-              if (value == null || value == _selectedTerm) return;
-              _loadLocalTerm(value);
+              if (!mounted || value == null || value == _selectedTerm) return;
+              if (onSelected != null) {
+                onSelected(value);
+              } else {
+                unawaited(_switchScheduleTerm(value));
+              }
             },
-    );
-    if (embedded) return selector;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
-      child: selector,
-    );
-  }
-
-  Widget _buildScheduleViewControls(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final weekFilter = (_s.highlightCurrentWeek || _s.filterByWeek)
-        ? Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                _s.filterByWeek && _s.highlightCurrentWeek
-                    ? '高亮+筛选'
-                    : _s.filterByWeek
-                    ? '按周筛选'
-                    : '本周视图',
-                style: TextStyle(fontSize: 12, color: colorScheme.onSurface),
-              ),
-              const SizedBox(width: 4),
-              DropdownButton<int>(
-                value: _s.currentWeek,
-                isDense: true,
-                items: List.generate(
-                  AcademicCalendar.weeksPerAcademicYear,
-                  (index) => DropdownMenuItem(
-                    value: index + 1,
-                    child: Text('第${index + 1}周'),
-                  ),
-                ),
-                onChanged: _settings == null
-                    ? null
-                    : (value) {
-                        if (value == null) return;
-                        setState(() => _settings!.currentWeek = value);
-                        _saveSettingsAndRefresh();
-                      },
-              ),
-            ],
-          )
-        : Text(
-            '未启用周视图',
-            style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
-          );
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-      child: Row(children: [weekFilter, const Spacer()]),
-    );
-  }
-
-  Widget _buildScheduleUpdateControls(
-    BuildContext context, {
-    required List<String> updateTerms,
-    required String selectedUpdateValue,
-    required bool compact,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final selector = _buildScheduleUpdateSelector(
-            updateTerms: updateTerms,
-            selectedUpdateValue: selectedUpdateValue,
-          );
-          final selectorBox = compact
-              ? Expanded(child: selector)
-              : SizedBox(width: 300, child: selector);
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  selectorBox,
-                  const SizedBox(width: 8),
-                  // 冷却状态只影响这个按钮的可用性，用 ListenableBuilder 局部重建，
-                  // 避免冷却倒计时每秒 setState 触发整页（含课表派生计算）重建。
-                  ListenableBuilder(
-                    listenable: dataSyncCooldown,
-                    builder: (context, _) => OutlinedButton.icon(
-                      onPressed:
-                          _loading ||
-                              dataSyncCooldown.isCooling(SyncResource.schedule)
-                          ? null
-                          : _openManualScheduleSave,
-                      icon: const Icon(Icons.sync, size: 16),
-                      label: Text(compact ? '更新' : '更新课表'),
-                      style: OutlinedButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        minimumSize: const Size(
-                          0,
-                          AppDimens.toolsButtonMinHeight,
-                        ),
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                    ),
-                  ),
-                  if (!compact) const Spacer(),
-                ],
-              ),
-              const SizedBox(height: 6),
-              SyncCooldownIndicator(resource: SyncResource.schedule),
-              const SizedBox(height: 2),
-              OutlinedButton.icon(
-                onPressed: _lastRawHtml.isEmpty ? null : _chooseScheduleExport,
-                icon: const Icon(Icons.save_alt, size: 15),
-                label: const Text('导出课表'),
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  minimumSize: const Size(0, 32),
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
     );
   }
 
@@ -327,10 +226,10 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
           ),
         ),
       ],
-      onChanged: _loading
+      onChanged: _toolsBusy
           ? null
           : (value) {
-              if (value == null) return;
+              if (!mounted || value == null) return;
               setState(() {
                 _selectedScheduleUpdateTerm = value == _latestScheduleTermsValue
                     ? null
@@ -346,7 +245,8 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
       key: ValueKey('schedule-week-${_s.currentWeek}'),
       initialValue: _s.currentWeek,
       decoration: InputDecoration(
-        labelText: _s.filterByWeek ? '按周筛选' : '当前周视图',
+        labelText: _s.filterByWeek ? '按周筛选' : '查看周次',
+        prefixIconConstraints: const BoxConstraints(minWidth: 36),
         prefixIcon: const Icon(Icons.view_week_outlined),
         border: const OutlineInputBorder(),
         isDense: true,
@@ -358,13 +258,7 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
         (index) =>
             DropdownMenuItem(value: index + 1, child: Text('第${index + 1}周')),
       ),
-      onChanged: _settings == null
-          ? null
-          : (value) {
-              if (value == null) return;
-              setState(() => _settings!.currentWeek = value);
-              _saveSettingsAndRefresh();
-            },
+      onChanged: _settings == null ? null : _selectWeek,
     );
   }
 
@@ -375,7 +269,7 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: colorScheme.surfaceContainerLow,
@@ -383,21 +277,22 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
           border: Border.all(color: colorScheme.outlineVariant.withAlpha(150)),
         ),
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           child: LayoutBuilder(
             builder: (context, constraints) {
-              final narrow = constraints.maxWidth < 1160;
+              // 默认窗口下给两个操作按钮留足空间，放大系统字体时可自然换行。
+              final roomy = constraints.maxWidth >= 980;
               final fields = [
                 SizedBox(
-                  width: narrow ? 190 : 240,
-                  child: _buildScheduleTermSelector(embedded: true),
+                  width: roomy ? 220 : 180,
+                  child: _buildScheduleTermSelector(),
                 ),
                 SizedBox(
-                  width: narrow ? 150 : 175,
+                  width: roomy ? 175 : 165,
                   child: _buildDesktopWeekSelector(context),
                 ),
                 SizedBox(
-                  width: narrow ? 270 : 320,
+                  width: roomy ? 280 : 191,
                   child: _buildScheduleUpdateSelector(
                     updateTerms: updateTerms,
                     selectedUpdateValue: selectedUpdateValue,
@@ -408,11 +303,11 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
                   listenable: dataSyncCooldown,
                   builder: (context, _) => FilledButton.icon(
                     onPressed:
-                        _loading ||
+                        _toolsBusy ||
                             dataSyncCooldown.isCooling(SyncResource.schedule)
                         ? null
                         : _openManualScheduleSave,
-                    icon: _loading
+                    icon: _toolsBusy
                         ? const SizedBox.square(
                             dimension: 17,
                             child: CircularProgressIndicator(strokeWidth: 2),
@@ -425,44 +320,22 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
                   onPressed: _lastRawHtml.isEmpty
                       ? null
                       : _chooseScheduleExport,
-                  icon: const Icon(Icons.more_horiz, size: 18),
-                  label: const Text('更多'),
+                  icon: const Icon(Icons.save_alt, size: 18),
+                  label: const Text('导出课表'),
                 ),
               ];
-              final content = narrow
-                  ? Wrap(
-                      spacing: 10,
-                      runSpacing: 10,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: fields,
-                    )
-                  : Row(
-                      children: [
-                        for (var i = 0; i < fields.length; i++) ...[
-                          if (i > 0) const SizedBox(width: 10),
-                          fields[i],
-                        ],
-                      ],
-                    );
+              final content = Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 10,
+                runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: fields,
+              );
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   content,
-                  const SizedBox(height: 8),
-                  // AnimatedSwitcher 的 key 含剩余秒数：包在 ListenableBuilder 里，
-                  // 让每秒变化的 key 只驱动这一小段动画，而不是整页重建。
-                  ListenableBuilder(
-                    listenable: dataSyncCooldown,
-                    builder: (context, _) => AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 180),
-                      child: SyncCooldownIndicator(
-                        key: ValueKey(
-                          dataSyncCooldown.remainingText(SyncResource.schedule),
-                        ),
-                        resource: SyncResource.schedule,
-                      ),
-                    ),
-                  ),
+                  const SyncCooldownIndicator(resource: SyncResource.schedule),
                 ],
               );
             },
@@ -472,96 +345,157 @@ mixin _ScheduleToolsSection on _SchedulePageDataSection, _ScheduleExportSection 
     );
   }
 
-  Widget _buildScheduleTools(
-    BuildContext context, {
-    required List<String> updateTerms,
-    required String selectedUpdateValue,
-    required bool compact,
-  }) {
-    return Column(
-      children: [
-        _buildScheduleTermSelector(),
-        _buildScheduleViewControls(context),
-        _buildScheduleUpdateControls(
-          context,
-          updateTerms: updateTerms,
-          selectedUpdateValue: selectedUpdateValue,
-          compact: compact,
+  Widget _buildCompactScheduleTools(BuildContext context) {
+    final onOpen = _toolsBusy ? null : _openScheduleTools;
+    final icon = _toolsBusy
+        ? const SizedBox.square(
+            dimension: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : const Icon(Icons.tune, size: 18);
+    final width = MediaQuery.sizeOf(context).width;
+    if (width < 190 + 12 * MediaQuery.textScalerOf(context).scale(14)) {
+      return IconButton(tooltip: '课表操作', onPressed: onOpen, icon: icon);
+    }
+    return TextButton.icon(
+      onPressed: onOpen,
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        minimumSize: const Size(0, 40),
+        textStyle: const TextStyle(
+          fontSize: AppDimens.toolsTitleFont,
+          fontWeight: FontWeight.w600,
         ),
-      ],
+      ),
+      icon: icon,
+      label: const Text('课表操作'),
     );
   }
 
-  Widget _buildCompactScheduleTools(
-    BuildContext context, {
-    required List<String> updateTerms,
-    required String selectedUpdateValue,
-  }) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: colorScheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: colorScheme.outlineVariant),
-        ),
-        child: Column(
-          children: [
-            InkWell(
-              borderRadius: BorderRadius.circular(18),
-              onTap: () => setState(
-                () => _scheduleToolsExpanded = !_scheduleToolsExpanded,
-              ),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 9, 10, 9),
-                child: Row(
+  Future<void> _openScheduleTools() async {
+    if (_toolsBusy ||
+        widget.preview ||
+        ModalRoute.isCurrentOf(context) == false) {
+      return;
+    }
+    final terms = _scheduleUpdateTerms();
+    // 先收起操作面板，再从课表页打开登录或导出路由，避免返回时多出一层面板。
+    final action = await showModalBottomSheet<_ScheduleToolAction>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (sheet) {
+        void close([_ScheduleToolAction? action]) {
+          if (ModalRoute.isCurrentOf(sheet) == true) {
+            Navigator.pop(sheet, action);
+          }
+        }
+
+        final cachedAt = _cachedAt;
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
                   children: [
-                    Icon(Icons.tune, size: 19, color: colorScheme.primary),
-                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        _scheduleToolsExpanded ? '收起课表操作' : '课表操作',
-                        style: TextStyle(
-                          fontSize: AppDimens.toolsTitleFont,
-                          fontWeight: FontWeight.w600,
-                          color: colorScheme.onSurface,
-                        ),
+                        '课表操作',
+                        style: Theme.of(sheet).textTheme.titleLarge,
                       ),
                     ),
-                    Text(
-                      _scheduleToolsExpanded ? '点击收起' : '学期 / 导出 / 更新',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Icon(
-                      _scheduleToolsExpanded
-                          ? Icons.expand_less
-                          : Icons.expand_more,
-                      color: colorScheme.onSurfaceVariant,
+                    IconButton(
+                      tooltip: '关闭课表操作',
+                      onPressed: close,
+                      icon: const Icon(Icons.close),
                     ),
                   ],
                 ),
-              ),
+                const SizedBox(height: 14),
+                _buildScheduleTermSelector(
+                  onSelected: (term) => close(() => _switchScheduleTerm(term)),
+                ),
+                if (cachedAt != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '上次更新：${formatCachedAt(cachedAt)}',
+                      style: Theme.of(sheet).textTheme.bodySmall,
+                    ),
+                  ),
+                const SizedBox(height: 18),
+                _buildScheduleUpdateSelector(
+                  updateTerms: terms,
+                  selectedUpdateValue:
+                      _selectedScheduleUpdateTerm ?? _latestScheduleTermsValue,
+                ),
+                const SizedBox(height: 18),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final half = (constraints.maxWidth - 12) / 2;
+                    final width =
+                        half >=
+                            72 + 4 * MediaQuery.textScalerOf(context).scale(14)
+                        ? half
+                        : constraints.maxWidth;
+                    return Wrap(
+                      spacing: 12,
+                      runSpacing: 10,
+                      children: [
+                        SizedBox(
+                          width: width,
+                          child: OutlinedButton.icon(
+                            onPressed: _canStartExport
+                                ? () => close(_chooseScheduleExport)
+                                : null,
+                            icon: const Icon(Icons.save_alt, size: 18),
+                            label: const Text('导出课表'),
+                          ),
+                        ),
+                        SizedBox(
+                          width: width,
+                          child: ListenableBuilder(
+                            listenable: dataSyncCooldown,
+                            builder: (context, _) {
+                              final left = dataSyncCooldown.remaining(
+                                SyncResource.schedule,
+                              );
+                              final seconds = (left.inMilliseconds / 1000)
+                                  .ceil();
+                              return FilledButton.icon(
+                                onPressed: _toolsBusy || left > Duration.zero
+                                    ? null
+                                    : () => close(_openManualScheduleSave),
+                                icon: const Icon(Icons.sync, size: 18),
+                                label: Text(
+                                  seconds > 0 ? '更新 (${seconds}s)' : '更新',
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
             ),
-            AnimatedSize(
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
-              child: _scheduleToolsExpanded
-                  ? _buildScheduleTools(
-                      context,
-                      updateTerms: updateTerms,
-                      selectedUpdateValue: selectedUpdateValue,
-                      compact: true,
-                    )
-                  : const SizedBox.shrink(),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
+    if (action == null ||
+        !mounted ||
+        _toolsBusy ||
+        ModalRoute.isCurrentOf(context) == false) {
+      return;
+    }
+    await action();
   }
 }

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../app_mode.dart';
 import '../campus_environment.dart';
+import '../campus_map_page.dart';
 import '../campus_navigator_page.dart';
 import '../campus_vpn.dart';
 import '../common.dart';
@@ -43,12 +44,12 @@ class VpnSetupPage extends StatefulWidget {
   State<VpnSetupPage> createState() => _VpnSetupPageState();
 }
 
-class _VpnSetupPageState extends State<VpnSetupPage> {
+class _VpnSetupPageState extends State<VpnSetupPage>
+    with AuthVisibilityGuard<VpnSetupPage> {
   final _idCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
   List<StoredAccount> _savedAccounts = const [];
   bool _submitting = false;
-  bool _showPassword = false;
   String? _error;
   String? _progress;
   bool _initialNoticeShown = false;
@@ -61,9 +62,10 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _initialNoticeShown) return;
         _initialNoticeShown = true;
+        final notice = widget.initialNotice!;
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text(widget.initialNotice!)));
+        ).showSnackBar(SnackBar(content: Text(notice)));
       });
     }
   }
@@ -85,6 +87,7 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
       _savedAccounts = accounts;
       // 默认填写最近一次认证的凭据，用户仍可直接编辑或用右侧箭头改选。
       if (_idCtrl.text.trim().isEmpty && accounts.isNotEmpty) {
+        showSensitiveValue = false;
         _idCtrl.text = accounts.first.username;
         _passwordCtrl.text = accounts.first.password;
       }
@@ -95,6 +98,7 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
     setState(() {
       _idCtrl.text = account.username;
       _passwordCtrl.text = account.password;
+      showSensitiveValue = false;
       _error = null;
     });
   }
@@ -345,11 +349,11 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
                   controller: _passwordCtrl,
                   label: '校园加速器密码',
                   icon: Icons.lock_outline,
-                  obscureText: !_showPassword,
+                  obscureText: !showSensitiveValue,
                   suffixIcon: AuthPasswordVisibilityButton(
-                    visible: _showPassword,
+                    visible: showSensitiveValue,
                     onPressed: () =>
-                        setState(() => _showPassword = !_showPassword),
+                        setState(() => showSensitiveValue = !showSensitiveValue),
                   ),
                 ),
                 const SizedBox(height: 24),
@@ -364,6 +368,21 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
                   const SizedBox(height: 16),
                 ],
                 _connectButtons(colorScheme),
+                const Divider(height: 24),
+                TextButton.icon(
+                  icon: const Icon(Icons.map_outlined, size: 20),
+                  label: const Text('校园地图'),
+                  onPressed: _submitting
+                      ? null
+                      : () {
+                          FocusScope.of(context).unfocus();
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const CampusMapPage(),
+                            ),
+                          );
+                        },
+                ),
               ],
             ),
           ),
@@ -475,7 +494,7 @@ class _VpnSetupPageState extends State<VpnSetupPage> {
     TextInputType? keyboardType,
     Widget? suffixIcon,
   }) {
-    return TextField(
+    return AuthTextField(
       controller: controller,
       obscureText: obscureText,
       keyboardType: keyboardType,

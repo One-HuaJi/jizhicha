@@ -6,6 +6,7 @@ use huse_vpn_core::nc::NcAuthReply;
 use huse_vpn_core::sac::{notify_safeupdate, SacClient, SacDiagnostics};
 use huse_vpn_core::tls::RawTlsClient;
 use huse_vpn_core::tunnel_android::run_android_tunnel;
+use huse_vpn_core::{error::diagnostic_error, vpn_debug};
 use jni::objects::{JObject, JString};
 use jni::sys::{jint, jstring};
 use jni::JNIEnv;
@@ -207,7 +208,8 @@ fn instance() -> &'static MobileHost {
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+// Android needs the live configuration to establish TUN. Do not derive Debug.
+#[derive(Clone, Serialize)]
 struct MobileStatus {
     connected: bool,
     stage: String,
@@ -320,13 +322,14 @@ impl SessionWriter {
         })
     }
 
-    fn fail(&self, username: &str, stage: &str, error: impl Into<String>) -> bool {
+    fn fail(&self, stage: &str, error: impl std::fmt::Display) -> bool {
         self.write(|status| {
-            status.connected = false;
-            status.stage = stage.to_string();
-            status.message = "连接未完成".into();
-            status.username = Some(username.to_string());
-            status.error = Some(error.into());
+            *status = MobileStatus {
+                stage: stage.into(),
+                message: "连接未完成".into(),
+                error: Some(diagnostic_error(error)),
+                ..MobileStatus::default()
+            };
         })
     }
 }
@@ -356,7 +359,7 @@ async fn prepare_inner(
     let address: SocketAddr = match SERVER.parse() {
         Ok(address) => address,
         Err(error) => {
-            session.fail(&username, "sac_error", format!("Gateway 地址无效: {error}"));
+            session.fail("sac_error", format!("Gateway 地址无效: {error}"));
             return;
         }
     };
@@ -377,7 +380,7 @@ async fn prepare_inner(
         Ok(value) => value,
         Err(_) => {
             drop(password);
-            session.fail(&username, "sac_error", "Gateway authentication timed out");
+            session.fail("sac_error", "Gateway authentication timed out");
             return;
         }
     };
@@ -385,7 +388,7 @@ async fn prepare_inner(
     let (sac_login, diagnostics) = match login {
         Ok(value) => value,
         Err(error) => {
-            session.fail(&username, "sac_error", error.to_string());
+            session.fail("sac_error", error);
             return;
         }
     };
@@ -398,7 +401,7 @@ async fn prepare_inner(
     let (request_len, response_len, result) = match userdata {
         Ok(value) => value,
         Err(error) => {
-            session.fail(&username, "session_error", error.to_string());
+            session.fail("session_error", error);
             return;
         }
     };
@@ -411,7 +414,6 @@ async fn prepare_inner(
     });
     if result != 0 {
         session.fail(
-            &username,
             "session_error",
             format!("Gateway GET_USERDATA rejected session setup with status 0x{result:08x}"),
         );
@@ -423,11 +425,11 @@ async fn prepare_inner(
         match tokio::time::timeout(SETUP_STEP_TIMEOUT, RawTlsClient::connect(address)).await {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
-                session.fail(&username, "tls_error", error.to_string());
+                session.fail("tls_error", error);
                 return;
             }
             Err(_) => {
-                session.fail(&username, "tls_error", "Gateway TLS handshake timed out");
+                session.fail("tls_error", "Gateway TLS handshake timed out");
                 return;
             }
         };
@@ -435,11 +437,11 @@ async fn prepare_inner(
     match tokio::time::timeout(SETUP_STEP_TIMEOUT, tls.send_nc_auth(&ticket, &username)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            session.fail(&username, "nc_error", error.to_string());
+            session.fail("nc_error", error);
             return;
         }
         Err(_) => {
-            session.fail(&username, "nc_error", "NC auth request timed out");
+            session.fail("nc_error", "NC auth request timed out");
             return;
         }
     }
@@ -448,27 +450,24 @@ async fn prepare_inner(
         // deployments. It is not fatal to keep connecting (the tunnel may still
         // work), but silently logging hid a possible "connected but no traffic"
         // state — record it as a surfaced warning instead.
-        eprintln!("HUSE mobile VPN session notification failed: {error}");
+        vpn_debug!("HUSE mobile VPN session notification failed: {error:?}");
         session.write(|status| {
-            status.warning = Some(format!(
-                "Gateway session notification failed; forwarding may be unavailable: {error}"
-            ));
+            status.warning = Some("Gateway session notification failed".into());
         });
     }
     let reply = match tokio::time::timeout(SETUP_STEP_TIMEOUT, tls.read_nc_auth_reply()).await {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
-            session.fail(&username, "nc_error", error.to_string());
+            session.fail("nc_error", error);
             return;
         }
         Err(_) => {
-            session.fail(&username, "nc_error", "NC auth reply timed out");
+            session.fail("nc_error", "NC auth reply timed out");
             return;
         }
     };
     if reply.virtual_ip.parse::<Ipv4Addr>().is_err() {
         session.fail(
-            &username,
             "nc_error",
             "Gateway returned an invalid virtual IPv4 address",
         );
@@ -548,11 +547,7 @@ fn start_tunnel(host: &'static MobileHost, tun_fd: RawFd) -> i32 {
             Ok(()) => "Android 加速器隧道已停止".to_string(),
             Err(error) => error.to_string(),
         };
-        tunnel_session.write(|status| {
-            status.connected = false;
-            status.stage = "tunnel_stopped".into();
-            status.error = Some(error);
-        });
+        tunnel_session.fail("tunnel_stopped", error);
         // 主动取消心跳（缺陷 2）：隧道都没了还继续续期，会把 tunnel_stopped
         // 覆盖回 connected，Dart 侧就会以为"已连接"而实际没有隧道。
         let heartbeat = lock_task(&state.heartbeat).take();
@@ -604,7 +599,7 @@ fn start_tunnel(host: &'static MobileHost, tun_fd: RawFd) -> i32 {
                                 status.error = None;
                             }
                         });
-                        eprintln!(
+                        vpn_debug!(
                             "HUSE VPN heartbeat recovered after {consecutive_failures} failures"
                         );
                     }
@@ -617,10 +612,10 @@ fn start_tunnel(host: &'static MobileHost, tun_fd: RawFd) -> i32 {
                         // 等更准确的原因。
                         if status.connected || heartbeat_may_restore_stage(&status.stage) {
                             status.stage = HEARTBEAT_ERROR_STAGE.into();
-                            status.error = Some(error.to_string());
+                            status.error = Some(diagnostic_error(&error));
                         }
                     });
-                    eprintln!(
+                    vpn_debug!(
                         "HUSE VPN heartbeat failed ({consecutive_failures} consecutive), retrying in {:?}",
                         heartbeat_backoff(consecutive_failures)
                     );
@@ -758,7 +753,6 @@ pub extern "system" fn Java_com_one_huaji_CampusVpnService_nativePrepare(
                     connected: false,
                     stage: "starting".into(),
                     message: "正在启动 Android 校园加速器".into(),
-                    username: Some(username.clone()),
                     ..MobileStatus::default()
                 };
             });

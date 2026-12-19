@@ -31,10 +31,9 @@ fn verify_gateway_spki_pin(spki_der: &[u8]) -> Result<()> {
     if GATEWAY_SPKI_SHA256_PINS.contains(&actual) {
         return Ok(());
     }
-    Err(HuseVpnError::Tls(format!(
-        "Gateway certificate SPKI pin mismatch (received {})",
-        hex::encode(actual)
-    )))
+    Err(HuseVpnError::Tls(
+        "Gateway certificate SPKI pin mismatch".into(),
+    ))
 }
 
 fn p_sha256(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
@@ -292,9 +291,13 @@ fn generate_pre_master_secret() -> Zeroizing<[u8; 48]> {
 
 impl RawTlsClient {
     pub async fn connect(addr: std::net::SocketAddr) -> Result<Self> {
-        let mut s = TcpStream::connect(addr)
+        let stream = TcpStream::connect(addr)
             .await
             .map_err(|e| HuseVpnError::Tls(format!("TCP {e}")))?;
+        Self::handshake(stream).await
+    }
+
+    pub(crate) async fn handshake(mut s: TcpStream) -> Result<Self> {
         let (rec, cr, ch) = build_ch();
         let mut hs = ch.clone();
         s.write_all(&rec)
@@ -339,16 +342,13 @@ impl RawTlsClient {
         let (ccs_type, ccs_body) = read_tls_record(&mut s).await?;
         if ccs_type != 0x14 || ccs_body != [0x01] {
             return Err(HuseVpnError::Tls(format!(
-                "expected server CCS, got type=0x{ccs_type:02x} body={}",
-                hex::encode(ccs_body)
+                "expected server CCS, got type=0x{ccs_type:02x} length={}",
+                ccs_body.len()
             )));
         }
         let (server_type, server_body) = read_tls_record(&mut s).await?;
         if server_type == 0x15 {
-            return Err(HuseVpnError::Tls(format!(
-                "server alert after Finished: {}",
-                hex::encode(server_body)
-            )));
+            return Err(HuseVpnError::Tls("server alert after Finished".into()));
         }
         let server_finished = decrypt_record(
             server_type,
@@ -411,10 +411,7 @@ impl RawTlsClient {
         )?;
         self.recv_seq += 1;
         if content_type == 0x15 {
-            return Err(HuseVpnError::Tls(format!(
-                "server alert: {}",
-                hex::encode(plaintext)
-            )));
+            return Err(HuseVpnError::Tls("server alert".into()));
         }
         Ok(plaintext)
     }
@@ -459,7 +456,7 @@ impl RawTlsReader {
     pub async fn read_record(&mut self) -> Result<Vec<u8>> {
         let (content_type, body) = read_tls_record(&mut self.stream).await?;
         if packet_trace_enabled() {
-            eprintln!(
+            crate::vpn_debug!(
                 "HUSE VPN downlink TLS record: type=0x{content_type:02x}, encrypted_len={}",
                 body.len()
             );
@@ -473,10 +470,7 @@ impl RawTlsReader {
         )?;
         self.recv_seq += 1;
         if content_type == 0x15 {
-            return Err(HuseVpnError::Tls(format!(
-                "server alert: {}",
-                hex::encode(plaintext)
-            )));
+            return Err(HuseVpnError::Tls("server alert".into()));
         }
         Ok(plaintext)
     }

@@ -12,8 +12,8 @@ import 'schedule_time.dart';
 /// —— 课表设置 ——
 /// - [highlightCurrentWeek]：本周视图——在课表中高亮"当前周"有课的课程。
 /// - [filterByWeek]：按周筛选——只显示所选周次有课的课程，其它周隐藏。默认开启。
-/// - [currentWeek]：手动选定的周次（1~20）。学校开课日期由作者维护，但仍允许手动调整，
-///   本周视图高亮与按周筛选都以它为准。
+/// - [currentWeek]：保留旧版设置作为无有效开学日时的回退。课表页会按系统日期
+///   初始化本周；翻周只更新页面副本，不持久化。
 /// - [scheduleTimeMode]：课表节次时间模式，默认按设备本地日期自动切换春秋冬季/夏季。
 /// - [peakShiftEnabled]：错峰上课表开关，默认**关闭**（作者 2026-10-08 明确要求
 ///   「错峰上课改成一个能开关的按钮，默认关闭，如果关闭则第二大节下面的错峰不显示」）。
@@ -117,10 +117,7 @@ class AppSettings {
         final version = json['_v'] as int? ?? 1;
         // 迁移分支与正常分支共用同一个解码器（`appSettingsFromJson`），
         // 差别只有 `_v == 1` 时 filterByWeek 字段尚不存在这一条。
-        return appSettingsFromJson(
-          json,
-          migrateFilterByWeek: version < 2,
-        );
+        return appSettingsFromJson(json, migrateFilterByWeek: version < 2);
       }
     } catch (_) {}
     return AppSettings();
@@ -186,13 +183,14 @@ AppSettings appSettingsFromJson(
     scheduleTextSize: json['scheduleTextSize'] as int? ?? 1,
     semesterStartDate: json['semesterStartDate'] as String? ?? '2026-09-07',
     currentWeek: json['currentWeek'] as int? ?? 1,
-    scheduleTimeMode: parseScheduleTimeMode(json['scheduleTimeMode'] as String?),
+    scheduleTimeMode: parseScheduleTimeMode(
+      json['scheduleTimeMode'] as String?,
+    ),
     peakShiftEnabled: json['peakShiftEnabled'] as bool? ?? false,
     courseCellFill: parseScheduleCellFill(json['courseCellFill'] as String?),
     fitToScreenEnabled: json['fitToScreenEnabled'] as bool? ?? true,
     courseColorEnabled: json['courseColorEnabled'] as bool? ?? false,
-    scheduleBackgroundPath:
-        json['scheduleBackgroundPath'] as String? ?? '',
+    scheduleBackgroundPath: json['scheduleBackgroundPath'] as String? ?? '',
     autoConnectCampus: json['autoConnectCampus'] as bool? ?? false,
     gradeCategoryEnabled: json['gradeCategoryEnabled'] as bool? ?? true,
     gradeSortByYear: json['gradeSortByYear'] as bool? ?? true,

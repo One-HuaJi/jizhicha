@@ -5,9 +5,10 @@
 //! compact big-endian message.  The message body is a sequence of fixed
 //! fields; strings are length-prefixed and padded to a four-byte boundary.
 
-use crate::error::{HuseVpnError, Result};
+use crate::error::{diagnostic_error, HuseVpnError, Result};
 use crate::nc::decode_ticket_hex;
 use crate::tls::RawTlsClient;
+use crate::vpn_debug;
 use serde::Serialize;
 use std::fmt;
 use std::net::SocketAddr;
@@ -22,7 +23,7 @@ const DEFAULT_AUTH_NAME: &str = "SAM-all";
 const GET_USERDATA_ATTEMPTS: usize = 3;
 const GET_USERDATA_TIMEOUT: Duration = Duration::from_secs(12);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SacAuthSource {
     pub auth_id: u32,
     pub auth_name: String,
@@ -54,7 +55,6 @@ impl fmt::Debug for SacLogin {
             )
             .field("auth_id", &self.auth_id)
             .field("sub_auth_id", &self.sub_auth_id)
-            .field("auth_name", &self.auth_name)
             .finish()
     }
 }
@@ -68,7 +68,6 @@ impl Drop for SacLogin {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SacDiagnostics {
-    pub gateway: String,
     pub get_portal_request_len: usize,
     pub get_portal_response_len: usize,
     pub get_userdata_request_len: Option<usize>,
@@ -78,7 +77,6 @@ pub struct SacDiagnostics {
     pub selected_auth_id: u32,
     pub selected_sub_auth_id: u32,
     pub selected_sub_auth_type: u32,
-    pub login_request_len: usize,
     pub login_response_len: usize,
     pub login_result: Option<u32>,
     /// Structural information only. The SAC response contains reusable
@@ -89,11 +87,41 @@ pub struct SacDiagnostics {
 
 pub struct SacClient {
     address: SocketAddr,
+    #[cfg(windows)]
+    interface: Option<crate::gateway_windows::GatewayInterface>,
 }
 
 impl SacClient {
     pub fn new(address: SocketAddr) -> Self {
-        Self { address }
+        Self {
+            address,
+            #[cfg(windows)]
+            interface: None,
+        }
+    }
+
+    /// Pin all sockets belonging to one Windows session to its uplink.
+    #[cfg(windows)]
+    pub async fn on_physical_interface(address: SocketAddr) -> Result<Self> {
+        let std::net::IpAddr::V4(ip) = address.ip() else {
+            return Err(HuseVpnError::Tunnel(
+                "Gateway must use an IPv4 address".into(),
+            ));
+        };
+        let interface = crate::gateway_windows::GatewayInterface::select(ip).await?;
+        Ok(Self {
+            address,
+            interface: Some(interface),
+        })
+    }
+
+    /// SAC, NC, session notification and heartbeat all use this same path.
+    pub async fn open_channel(&self) -> Result<RawTlsClient> {
+        #[cfg(windows)]
+        if let Some(interface) = self.interface {
+            return RawTlsClient::handshake(interface.connect(self.address).await?).await;
+        }
+        RawTlsClient::connect(self.address).await
     }
 
     /// Enumerate the authentication sources advertised by this Gateway
@@ -158,7 +186,6 @@ impl SacClient {
         let login_response_summary = summarize_login_response(&login_reply);
         let (ticket, result) = parse_login_reply(&login_reply)?;
         let diagnostics = SacDiagnostics {
-            gateway: self.address.to_string(),
             get_portal_request_len: get_portal_len,
             get_portal_response_len: get_reply_len,
             get_userdata_request_len: None,
@@ -168,7 +195,6 @@ impl SacClient {
             selected_auth_id: selected.auth_id,
             selected_sub_auth_id: selected.sub_auth_id,
             selected_sub_auth_type: selected.sub_auth_type,
-            login_request_len: login_request.len(),
             login_response_len: login_reply.len(),
             login_result: Some(result),
             login_response_summary,
@@ -185,7 +211,7 @@ impl SacClient {
     }
 
     async fn exchange(&self, request: &[u8]) -> Result<Vec<u8>> {
-        let mut tls = RawTlsClient::connect(self.address).await?;
+        let mut tls = self.open_channel().await?;
         tls.write(request).await?;
         tls.read_record().await
     }
@@ -223,13 +249,14 @@ impl SacClient {
                     break;
                 }
                 Ok(Err(error)) => {
-                    eprintln!(
-                        "HUSE VPN GET_USERDATA transport failure: attempt={attempt}/{GET_USERDATA_ATTEMPTS}, error={error}"
+                    vpn_debug!(
+                        "HUSE VPN GET_USERDATA transport failure: attempt={attempt}/{GET_USERDATA_ATTEMPTS}, error={}",
+                        diagnostic_error(&error)
                     );
                     last_error = Some(error);
                 }
                 Err(_) => {
-                    eprintln!(
+                    vpn_debug!(
                         "HUSE VPN GET_USERDATA timeout: attempt={attempt}/{GET_USERDATA_ATTEMPTS}"
                     );
                     last_error = Some(HuseVpnError::Authentication(
@@ -263,7 +290,7 @@ impl SacClient {
             )));
         }
         let result = u32::from_be_bytes(response[8..12].try_into().unwrap());
-        eprintln!(
+        vpn_debug!(
             "HUSE VPN GET_USERDATA response: request_len={}, response_len={}, result=0x{result:08x}",
             request.len(),
             response.len(),
@@ -292,7 +319,7 @@ impl SacClient {
                 "unexpected Gateway heartbeat response type 0x{response_type:08x}"
             )));
         }
-        eprintln!(
+        vpn_debug!(
             "HUSE VPN heartbeat accepted: request_len={}, response_len={}",
             request.len(),
             response.len()
@@ -325,15 +352,19 @@ impl SacClient {
 /// virtual-adapter setup. The ticket is kept in memory and is never included
 /// in an error string or diagnostic payload.
 pub async fn notify_safeupdate(address: SocketAddr, ticket: &[u8; 32]) -> Result<()> {
+    notify_safeupdate_via(&SacClient::new(address), ticket).await
+}
+
+pub async fn notify_safeupdate_via(client: &SacClient, ticket: &[u8; 32]) -> Result<()> {
     let request = format!(
         "GET /extra/safeupdate.php?ticket={} HTTP/1.1\r\nHost: {}\r\nUser-Agent: HUSE-VPN-Next/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         hex::encode(ticket),
-        address,
+        client.address,
     );
     let response = tokio::time::timeout(Duration::from_secs(10), async {
         // Reuse the Gateway-compatible TLS implementation so this auxiliary
         // HTTPS request is protected by the same SPKI pin as SAC and NC.
-        let mut tls = RawTlsClient::connect(address).await?;
+        let mut tls = client.open_channel().await?;
         tls.write(request.as_bytes()).await?;
         let mut response = Vec::new();
         while !response.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -362,7 +393,7 @@ pub async fn notify_safeupdate(address: SocketAddr, ticket: &[u8; 32]) -> Result
             "Gateway session notification returned HTTP {status}"
         )));
     }
-    eprintln!("HUSE VPN session notification response: HTTP {}", status);
+    vpn_debug!("HUSE VPN session notification response: HTTP {}", status);
     Ok(())
 }
 
@@ -477,12 +508,10 @@ fn parse_login_reply(frame: &[u8]) -> Result<([u8; 32], u32)> {
     let result = reader.u32()?;
 
     if result != 0 {
-        let gateway_message = find_gateway_message(&mut reader);
-        let suffix = gateway_message
-            .map(|message| format!("; gateway_message={message}"))
-            .unwrap_or_default();
+        // A rejection can include an arbitrary echo of the submitted account.
+        // The numeric result is sufficient for the application and diagnostics.
         return Err(HuseVpnError::Authentication(format!(
-            "SAC LOGIN rejected (0x{result:08x}){suffix}"
+            "SAC LOGIN rejected (0x{result:08x})"
         )));
     }
 
@@ -550,35 +579,6 @@ fn parse_ticket_field(reader: &mut SacReader<'_>) -> Result<[u8; 32]> {
     let mut ticket = [0u8; 32];
     ticket.copy_from_slice(bytes);
     Ok(ticket)
-}
-
-fn find_gateway_message(reader: &mut SacReader<'_>) -> Option<String> {
-    let mut best: Option<String> = None;
-    while reader.offset + 4 <= reader.data.len() {
-        let here = reader.offset;
-        let length = u32::from_be_bytes(reader.data[here..here + 4].try_into().unwrap()) as usize;
-        // 长度来自远端：用 checked 对齐。32 位目标上 `length + 3` 会回绕
-        // （debug 构建在加法处直接 panic）；溢出或长度越界都按「无法解析」处理，
-        // 前移 4 字节继续扫，语义与改前一致。length <= 1024 也保证了
-        // `here + 4 + padded` 不会溢出。
-        let aligned = padded_len(length).filter(|_| length > 0 && length <= 1024);
-        if let Some(padded) = aligned {
-            if here + 4 + padded <= reader.data.len() {
-                let candidate = &reader.data[here + 4..here + 4 + length];
-                if candidate
-                    .iter()
-                    .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
-                    && best.as_ref().is_none_or(|current| length > current.len())
-                {
-                    best = String::from_utf8(candidate.to_vec()).ok();
-                }
-                reader.offset = here + 4 + padded;
-                continue;
-            }
-        }
-        reader.offset = here + 4;
-    }
-    best
 }
 
 fn summarize_login_response(frame: &[u8]) -> String {
@@ -861,7 +861,23 @@ mod tests {
         assert!(parse_login_reply(&login_frame).is_err());
     }
 
-    /// 同上，但走 result != 0 的 find_gateway_message 扫描分支。
+    /// 拒绝响应只能暴露数字结果，不能回显网关附加的任意字符串。
+    #[test]
+    fn login_rejection_drops_gateway_echo() {
+        let mut body = 0x020004abu32.to_be_bytes().to_vec();
+        push_string(&mut body, "demo-account demo-secret 192.0.2.8");
+        let mut frame = (MSG_SAC_LOGIN | 0x8000_0000).to_be_bytes().to_vec();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        let error = parse_login_reply(&frame).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "school accelerator authentication failed: SAC LOGIN rejected (0x020004ab)"
+        );
+        assert_eq!(diagnostic_error(error), "SAC LOGIN rejected (0x020004ab)");
+    }
+
+    /// 畸形拒绝响应不能触发越界读取。
     #[test]
     fn rejects_overflowing_gateway_message_length() {
         let mut login_body = 1u32.to_be_bytes().to_vec();
@@ -895,8 +911,8 @@ mod tests {
             !rendered.contains("5a5a"),
             "ticket bytes leaked: {rendered}"
         );
-        // 其它字段仍要可见，否则脱敏就把诊断信息一起废掉了。
-        assert!(rendered.contains("SAM-all"), "{rendered}");
+        // 认证源名也来自网关；诊断只保留数值标识。
+        assert!(!rendered.contains("SAM-all"));
         assert!(rendered.contains("auth_id"), "{rendered}");
     }
 

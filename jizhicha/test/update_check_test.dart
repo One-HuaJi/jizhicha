@@ -1,6 +1,8 @@
+import 'dart:ffi' show Abi;
 import 'dart:io' show HandshakeException, SocketException;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:jizhicha/update_check.dart';
@@ -83,64 +85,137 @@ void main() {
       'assets': assets,
     };
 
-    test('Android 取名字含 arm64 的资产', () {
-      final ok = parseLatestReleaseJson(
-        release(
-          assets: [
-            {'name': 'jizhicha-1.1.5-Windows.zip', 'browser_download_url': 'w'},
-            {'name': 'jizhicha-1.1.5-arm64-v8a.apk', 'browser_download_url': 'a'},
-          ],
-        ),
-        isWindows: false,
+    Map<String, String> asset(String name, {String tag = 'v1.1.5'}) => {
+      'name': name,
+      'browser_download_url':
+          'https://github.com/One-HuaJi/jizhicha/releases/download/$tag/$name',
+    };
+
+    const packages = {
+      Abi.androidArm64: 'jizhicha-v1.1.5-arm64-v8a.apk',
+      Abi.androidX64: 'jizhicha-v1.1.5-x86_64.apk',
+      Abi.windowsX64: 'jizhicha-v1.1.5-windows-x64.zip',
+    };
+    for (final entry in packages.entries) {
+      test('${entry.key} 只选本架构的安装包，忽略校验文件和其他版本', () {
+        final ok = parseLatestReleaseJson(
+          release(
+            assets: [
+              asset('${entry.value}.sha256'),
+              asset(entry.value.replaceFirst('1.1.5', '1.1.4')),
+              asset('jizhicha-1.1.5-Windows.zip'),
+              asset('jizhicha-1.1.5-arm64.apk'),
+              ...packages.values.map(asset),
+            ],
+          ),
+          abi: entry.key,
+        );
+        expect(ok!.version, '1.1.5');
+        expect(ok.assetName, entry.value);
+        expect(ok.downloadUrl, asset(entry.value)['browser_download_url']);
+        expect(ok.hasDownload, isTrue);
+        expect(ok.endpoint, 'api');
+      });
+    }
+
+    test('兼容早期的 Windows ZIP 和 Android APK 文件名', () {
+      const files = {
+        Abi.windowsX64: 'jizhicha-1.0.9-Windows.zip',
+        Abi.androidArm64: 'Jizhicha-v1.0.9-arm64.apk',
+        Abi.androidX64: 'jizhicha-1.0.9-x86_64.apk',
+      };
+      final data = release(
+        tag: 'v1.0.9',
+        assets: [for (final name in files.values) asset(name, tag: 'v1.0.9')],
       );
-      expect(ok, isNotNull);
-      expect(ok!.version, '1.1.5');
-      expect(ok.downloadUrl, 'a');
-      expect(ok.endpoint, 'api');
+      for (final entry in files.entries) {
+        final ok = parseLatestReleaseJson(data, abi: entry.key);
+        expect(ok!.assetName, entry.value);
+        expect(ok.hasUpdate, isFalse);
+      }
     });
 
-    test('Windows 取名字含 Windows 的资产', () {
-      final ok = parseLatestReleaseJson(
-        release(
-          assets: [
-            {'name': 'jizhicha-1.1.5-Windows.zip', 'browser_download_url': 'w'},
-            {'name': 'jizhicha-1.1.5-arm64-v8a.apk', 'browser_download_url': 'a'},
-          ],
-        ),
-        isWindows: true,
+    test('只发 ARM64 时其他平台不直接下载，32 位 x86 也不选 x86_64', () {
+      final data = release(assets: [asset(packages[Abi.androidArm64]!)]);
+      for (final abi in [Abi.androidX64, Abi.windowsX64, Abi.windowsArm64]) {
+        final ok = parseLatestReleaseJson(data, abi: abi)!;
+        expect(ok.hasDownload, isFalse);
+        expect(ok.downloadUrl, ok.htmlUrl);
+      }
+      final unsupported = parseLatestReleaseJson(
+        release(assets: packages.values.map(asset).toList()),
+        abi: Abi.androidIA32,
       );
-      expect(ok!.downloadUrl, 'w');
+      expect(unsupported!.hasDownload, isFalse);
+    });
+
+    test('下载地址和发布页地址都缺失时仍可打开 Releases', () {
+      final ok = parseLatestReleaseJson({
+        'tag_name': 'v99.0.0',
+        'html_url': '',
+        'assets': [
+          null,
+          {'name': packages[Abi.androidX64], 'browser_download_url': '  '},
+        ],
+      }, abi: Abi.androidX64);
+      expect(ok!.downloadUrl, releasesPageUrl);
+      expect(ok.hasDownload, isFalse);
+      expect(ok.statusText, contains('发布页'));
     });
 
     test('找不到匹配资产时回退到 html_url（不是空串）', () {
-      final ok = parseLatestReleaseJson(release(), isWindows: false);
+      final ok = parseLatestReleaseJson(release(), abi: Abi.androidArm64);
       expect(ok, isNotNull);
       expect(ok!.downloadUrl, contains('/releases/tag/'));
     });
 
     test('缺少 tag_name 返回 null', () {
       expect(
-        parseLatestReleaseJson({'assets': []}, isWindows: false),
+        parseLatestReleaseJson({'assets': []}, abi: Abi.androidArm64),
         isNull,
       );
     });
 
     test('非 Map 输入返回 null', () {
-      expect(parseLatestReleaseJson('nope', isWindows: false), isNull);
-      expect(parseLatestReleaseJson(null, isWindows: false), isNull);
+      expect(parseLatestReleaseJson('nope', abi: Abi.androidArm64), isNull);
+      expect(parseLatestReleaseJson(null, abi: Abi.androidArm64), isNull);
     });
 
     test('hasUpdate 按当前版本判断', () {
       final newer = parseLatestReleaseJson(
         release(tag: 'v99.0.0'),
-        isWindows: false,
+        abi: Abi.androidArm64,
       );
       final older = parseLatestReleaseJson(
         release(tag: 'v1.0.0'),
-        isWindows: false,
+        abi: Abi.androidArm64,
       );
       expect(newer!.hasUpdate, isTrue);
       expect(older!.hasUpdate, isFalse);
+    });
+
+    testWidgets('更新弹窗区分 Windows 下载和无可用安装包的发布页', (tester) async {
+      Future<void> open(UpdateCheckOk result) async {
+        await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+        final context = tester.element(find.byType(Scaffold));
+        final dialog = showUpdateDialog(context, result);
+        await tester.pumpAndSettle();
+        if (result.hasDownload) {
+          expect(find.text(result.assetName!), findsOneWidget);
+          expect(find.textContaining('完整解压'), findsOneWidget);
+          expect(find.text('下载更新'), findsOneWidget);
+        } else {
+          expect(find.text('查看发布页'), findsOneWidget);
+          expect(find.text('下载更新'), findsNothing);
+        }
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        await dialog;
+      }
+
+      final data = release(assets: [asset(packages[Abi.windowsX64]!)]);
+      await open(parseLatestReleaseJson(data, abi: Abi.windowsX64)!);
+      await open(parseLatestReleaseJson(data, abi: Abi.androidX64)!);
     });
   });
 
@@ -164,7 +239,9 @@ void main() {
 
     test('域名解析失败归为 dns', () {
       expect(
-        classifyFailure(const SocketException("Failed host lookup: 'api.github.com'")),
+        classifyFailure(
+          const SocketException("Failed host lookup: 'api.github.com'"),
+        ),
         UpdateCheckFailure.dns,
       );
     });
@@ -201,6 +278,24 @@ void main() {
 
     test('其它异常归为 unknown', () {
       expect(classifyFailure('weird'), UpdateCheckFailure.unknown);
+    });
+
+    test('Dio 未提供内部异常时不会递归调用自身', () {
+      expect(
+        classifyFailure(dio(DioExceptionType.connectionError)),
+        UpdateCheckFailure.connection,
+      );
+      expect(
+        classifyFailure(dio(DioExceptionType.unknown)),
+        UpdateCheckFailure.unknown,
+      );
+    });
+
+    test('无效的发布数据触发备用端点', () {
+      expect(
+        classifyFailure(const FormatException()),
+        UpdateCheckFailure.parse,
+      );
     });
   });
 

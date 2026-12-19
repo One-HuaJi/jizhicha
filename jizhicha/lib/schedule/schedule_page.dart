@@ -1,9 +1,11 @@
 // 课表页库根：State 骨架、生命周期、页面 build；其余成员按职责拆到同级 part 文件。
+import 'dart:async' show Timer, unawaited;
 import 'dart:io' show Directory, File, Platform;
 import 'dart:isolate' show Isolate;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
@@ -23,8 +25,8 @@ import '../common.dart';
 import '../education_auto_login.dart';
 import '../jwxt_client.dart';
 import '../offline_sync.dart';
+import '../preview_data.dart';
 import '../schedule_cache_store.dart';
-import '../schedule_time.dart';
 import '../sync_cooldown.dart';
 import '../ui_constants.dart';
 import '../widget_schedule_store.dart';
@@ -34,7 +36,8 @@ import 'schedule_cell_layout.dart';
 import 'schedule_course_block.dart';
 import 'schedule_fit_layout.dart';
 import 'schedule_ics.dart';
-import 'schedule_peak_style.dart';
+import 'schedule_time_cell.dart';
+import 'schedule_week.dart';
 
 part 'schedule_data.dart';
 part 'schedule_diagnostics.dart';
@@ -48,7 +51,12 @@ part 'schedule_tools.dart';
 class SchedulePage extends StatefulWidget {
   final String studentId;
 
-  const SchedulePage({required this.studentId, super.key});
+  final bool preview;
+  const SchedulePage({
+    required this.studentId,
+    this.preview = false,
+    super.key,
+  });
 
   @override
   State<SchedulePage> createState() => _SchedulePageState();
@@ -68,34 +76,111 @@ class _SchedulePageState extends State<SchedulePage>
   @override
   String get campusStudentId => widget.studentId;
 
+  late final AppLifecycleListener _calendarLifecycle;
+  late ValueListenable<TickerModeData> _visibility;
+  Timer? _calendarTimer;
+  DateTime? _lastCalendarDay;
+
   @override
   void initState() {
     super.initState();
-    appSettingsRevision.addListener(_reloadSettings);
-    campusEnvironment.addListener(_refreshCampusEnvironment);
+    if (!widget.preview) {
+      appSettingsRevision.addListener(_reloadSettings);
+      campusEnvironment.addListener(_refreshCampusEnvironment);
+    }
+    _calendarLifecycle = AppLifecycleListener(
+      onResume: _checkCalendar,
+      onShow: _checkCalendar,
+      onHide: () => _calendarTimer?.cancel(),
+    );
+    _visibility = TickerMode.getValuesNotifier(context)
+      ..addListener(_onVisible);
+    _checkCalendar();
     // 冷却倒计时不再由整页监听：只有「更新按钮 + 冷却指示器」那一小块重建，
     // 见 SyncCooldownIndicator 与下面包住按钮的 ListenableBuilder。
     _initialize();
   }
 
+  /// 午夜准时换日。前台运行中手动调整系统日期时，最多一分钟后校正。
+  /// 没有跨日时不读取课表、不触发重建。
+  void _checkCalendar() {
+    if (!mounted) return;
+    _calendarTimer?.cancel();
+    final now = DateTime.now();
+    final day = DateUtils.dateOnly(now);
+    if (_lastCalendarDay != day) {
+      _lastCalendarDay = day;
+      if (_settings != null) {
+        setState(() => _syncWeek(now));
+        unawaited(_refreshActiveSchedule());
+      }
+    }
+    final midnight = DateTime(now.year, now.month, now.day + 1);
+    final remaining = midnight.difference(now);
+    const minute = Duration(minutes: 1);
+    _calendarTimer = Timer(
+      remaining < minute ? remaining : minute,
+      _checkCalendar,
+    );
+  }
+
+  @override
+  Future<void> _refreshActiveSchedule() async {
+    if (widget.preview || !_loadedFromCache || _loading) return;
+    final active = AcademicCalendar.startedTerms(
+      _terms,
+      now: DateTime.now(),
+      semesterStart: _s.semesterStartDate,
+    ).firstOrNull;
+    if (_manualTerm == null && active != null && active != _selectedTerm) {
+      await _loadLocalTerm(active);
+      if (!mounted) return;
+    }
+    await WidgetScheduleStore.writeCurrentSchedule(
+      widget.studentId,
+      loadedTerm: _selectedTerm,
+      loadedCourses: _courses,
+    );
+  }
+
+  // 只在跨日后重新显示时校对课表，避免切换标签就重建整张表。
+  void _onVisible() {
+    if (_visibility.value.enabled &&
+        !DateUtils.isSameDay(_lastCalendarDay, DateTime.now())) {
+      _checkCalendar();
+    }
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _visibility.removeListener(_onVisible);
+    _visibility = TickerMode.getValuesNotifier(context)
+      ..addListener(_onVisible);
+    _onVisible();
+  }
+
   @override
   void dispose() {
-    appSettingsRevision.removeListener(_reloadSettings);
-    campusEnvironment.removeListener(_refreshCampusEnvironment);
+    _visibility.removeListener(_onVisible);
+    _calendarTimer?.cancel();
+    _calendarLifecycle.dispose();
+    if (!widget.preview) {
+      appSettingsRevision.removeListener(_reloadSettings);
+      campusEnvironment.removeListener(_refreshCampusEnvironment);
+    }
     super.dispose();
   }
 
-
   @override
   Widget build(BuildContext context) {
-    final updateTerms = _scheduleUpdateTerms();
-    final selectedUpdateValue = _selectedScheduleUpdateTerm == null
-        ? _latestScheduleTermsValue
-        : _selectedScheduleUpdateTerm!;
-    final compact = MediaQuery.sizeOf(context).shortestSide < 600;
+    final size = MediaQuery.sizeOf(context);
+    final compact = size.width < 900;
     final pure =
+        Theme.of(context).platform == TargetPlatform.android &&
         compact &&
-        MediaQuery.orientationOf(context) == Orientation.landscape;
+        size.height < 500 &&
+        size.width > size.height;
     return Scaffold(
       // 课表页没有 AppBar，必须自己避开 Android 状态栏；否则账号摘要
       // 会从屏幕顶部开始绘制，被时间、电量和网络图标覆盖。
@@ -111,7 +196,7 @@ class _SchedulePageState extends State<SchedulePage>
             // 因此导出的图片里永远没有背景图（作者明确要求）。
             // 细节见 schedule_background_layer.dart。
             final tableContent = ScheduleBackgroundLayer(
-              path: _s.scheduleBackgroundPath,
+              path: widget.preview ? '' : _s.scheduleBackgroundPath,
               child: RepaintBoundary(
                 key: _scheduleRepaintKey,
                 child: ColoredBox(
@@ -139,22 +224,17 @@ class _SchedulePageState extends State<SchedulePage>
                           // 字号放大到挤成竖排单字。这里只限制课表区域的放大上限，
                           // 其它页面仍完全跟随系统字号。
                           maxScaleFactor: 1.3,
-                          child: _buildScheduleTable(),
+                          child: _buildScheduleTable(pure: pure),
                         ),
                 ),
               ),
             );
-            if (pure) {
+            if (pure && !widget.preview) {
               return Center(
                 child: SizedBox(width: contentWidth, child: tableContent),
               );
             }
-            final header = _buildScheduleHeader(
-              context,
-              compact: compact,
-              updateTerms: updateTerms,
-              selectedUpdateValue: selectedUpdateValue,
-            );
+            final header = _buildScheduleHeader(context, compact: compact);
             return Column(
               children: [
                 ConstrainedBox(
@@ -167,20 +247,17 @@ class _SchedulePageState extends State<SchedulePage>
                     ),
                   ),
                 ),
-                if (_semesterEnded)
+                if (_weekSelection.semesterEnded && !widget.preview)
                   Center(
                     child: SizedBox(
                       width: contentWidth,
                       child: _buildSemesterEndedBanner(context),
                     ),
                   ),
-                const Divider(),
+                const Divider(height: 1),
                 Expanded(
                   child: Center(
-                    child: SizedBox(
-                      width: contentWidth,
-                      child: tableContent,
-                    ),
+                    child: SizedBox(width: contentWidth, child: tableContent),
                   ),
                 ),
               ],
@@ -191,51 +268,52 @@ class _SchedulePageState extends State<SchedulePage>
     );
   }
 
-  /// 顶部三行（账号状态 / 周次进度条 / 工具行）的**可折叠**外壳。
-  ///
-  /// 作者口径（「一屏显示」配套）：这三行可以折叠，把高度让给课表。
-  /// 折叠后留一行摘要（当前周次 + 学期）加一个展开按钮——不是全隐藏，
-  /// 否则用户不知道现在看的是第几周、也不知道去哪展开。
-  /// 状态刻意**不持久化**：它是"临时看一眼整表"的开关，重启回到展开态，
-  /// 没有进 AppSettings（也就没有多出一个需要迁移的字段）。
-  Widget _buildScheduleHeader(
-    BuildContext context, {
-    required bool compact,
-    required List<String> updateTerms,
-    required String selectedUpdateValue,
-  }) {
-    final collapsed = _headerCollapsed;
-    final rows = compact
-        ? <Widget>[
-            _buildCompactScheduleStatus(context),
-            _buildWeekProgressBar(context),
-            _buildCompactScheduleTools(
-              context,
-              updateTerms: updateTerms,
-              selectedUpdateValue: selectedUpdateValue,
+  /// 折叠后仍保留可点选的周次和学期摘要。
+  Widget _buildScheduleHeader(BuildContext context, {required bool compact}) {
+    final toggle = _buildScheduleHeaderToggle(context);
+    if (widget.preview) {
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 14, right: 8),
+            child: Row(
+              children: [
+                const Expanded(child: Text('示例课表')),
+                _buildCompactWeekChip(context),
+                toggle,
+              ],
             ),
-          ]
-        : <Widget>[
-            _buildScheduleAccountStatus(context),
-            _buildWeekProgressBar(context),
-            _buildDesktopScheduleTools(
-              context,
-              updateTerms: updateTerms,
-              selectedUpdateValue: selectedUpdateValue,
-            ),
-          ];
+          ),
+          if (!_headerCollapsed) _buildWeekProgressBar(context),
+        ],
+      );
+    }
+    if (_headerCollapsed) {
+      return Row(
+        children: [
+          Expanded(child: _buildScheduleHeaderSummary(context)),
+          toggle,
+        ],
+      );
+    }
     return Column(
       children: [
-        Row(
-          children: [
-            if (collapsed)
-              Expanded(child: _buildScheduleHeaderSummary(context))
-            else
-              const Spacer(),
-            _buildScheduleHeaderToggle(context),
-          ],
+        if (compact)
+          _buildCompactScheduleStatus(context, toggle)
+        else
+          _buildScheduleAccountStatus(context, toggle),
+        _buildWeekProgressBar(
+          context,
+          canPick: compact,
+          trailing: compact ? _buildCompactScheduleTools(context) : null,
         ),
-        if (!collapsed) ...rows,
+        if (!compact)
+          _buildDesktopScheduleTools(
+            context,
+            updateTerms: _scheduleUpdateTerms(),
+            selectedUpdateValue:
+                _selectedScheduleUpdateTerm ?? _latestScheduleTermsValue,
+          ),
       ],
     );
   }
@@ -245,24 +323,28 @@ class _SchedulePageState extends State<SchedulePage>
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-      child: Text(
-        '第${_s.currentWeek}周 · $_selectedTerm',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+      child: InkWell(
+        onTap: _settings == null ? null : _openWeekPicker,
+        child: Text(
+          '$_weekSummary · $_selectedTerm',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+        ),
       ),
     );
   }
 
-  /// 折叠 / 展开的小按钮（图标 + 文案，命中区 32px 高）。
+  /// 展开时复用账号行，折叠时复用周次摘要行。
   Widget _buildScheduleHeaderToggle(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final collapsed = _headerCollapsed;
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: () => setState(() => _headerCollapsed = !collapsed),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 40),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -280,6 +362,4 @@ class _SchedulePageState extends State<SchedulePage>
       ),
     );
   }
-
 }
-

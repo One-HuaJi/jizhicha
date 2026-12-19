@@ -10,6 +10,7 @@ import '../campus_navigator_page.dart';
 import '../captcha_ocr.dart';
 import '../credential_store.dart';
 import '../jwxt_client.dart';
+import 'auth_shared.dart';
 
 enum _PasswordRecoveryStep { account, identity, success }
 
@@ -47,7 +48,8 @@ class EducationPasswordRecoveryPage extends StatefulWidget {
 }
 
 class _EducationPasswordRecoveryPageState
-    extends State<EducationPasswordRecoveryPage> {
+    extends State<EducationPasswordRecoveryPage>
+    with AuthVisibilityGuard<EducationPasswordRecoveryPage> {
   late final TextEditingController _studentIdCtrl;
   final _captchaCtrl = TextEditingController();
   final _identityCtrl = TextEditingController();
@@ -56,7 +58,6 @@ class _EducationPasswordRecoveryPageState
   Uint8List? _captchaBytes;
   bool _loadingCaptcha = false;
   bool _submitting = false;
-  bool _showIdentity = false;
   bool _localCredentialsInvalidated = false;
   bool _captchaOcrEnabled = true;
   bool _captchaOcrBusy = false;
@@ -409,7 +410,7 @@ class _EducationPasswordRecoveryPageState
           style: Theme.of(context).textTheme.titleLarge,
         ),
         const SizedBox(height: 16),
-        TextField(
+        AuthTextField(
           controller: _studentIdCtrl,
           keyboardType: TextInputType.number,
           enabled: !_submitting,
@@ -423,13 +424,10 @@ class _EducationPasswordRecoveryPageState
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
-              child: TextField(
+              child: AuthTextField(
                 controller: _captchaCtrl,
                 enabled: !_submitting,
                 keyboardType: TextInputType.visiblePassword,
-                textCapitalization: TextCapitalization.none,
-                autocorrect: false,
-                enableSuggestions: false,
                 onChanged: (value) {
                   final lower = value.toLowerCase();
                   if (lower == value) return;
@@ -537,21 +535,21 @@ class _EducationPasswordRecoveryPageState
           style: TextStyle(color: colorScheme.onSurfaceVariant),
         ),
         const SizedBox(height: 20),
-        TextField(
+        AuthTextField(
           controller: _identityCtrl,
           enabled: !_submitting,
-          obscureText: !_showIdentity,
+          obscureText: !showSensitiveValue,
           keyboardType: TextInputType.visiblePassword,
-          autocorrect: false,
-          enableSuggestions: false,
           decoration: InputDecoration(
             labelText: '身份证件号',
             prefixIcon: const Icon(Icons.credit_card),
             suffixIcon: IconButton(
-              tooltip: _showIdentity ? '隐藏' : '显示',
-              onPressed: () => setState(() => _showIdentity = !_showIdentity),
+              tooltip: showSensitiveValue ? '隐藏' : '显示',
+              onPressed: () => setState(
+                () => showSensitiveValue = !showSensitiveValue,
+              ),
               icon: Icon(
-                _showIdentity ? Icons.visibility_off : Icons.visibility,
+                showSensitiveValue ? Icons.visibility_off : Icons.visibility,
               ),
             ),
           ),
@@ -606,7 +604,10 @@ class _EducationPasswordRecoveryPageState
           style: Theme.of(context).textTheme.titleLarge,
         ),
         const SizedBox(height: 12),
-        Text(_successMessage ?? '密码已重置为身份证件号后六位', textAlign: TextAlign.center),
+        Text(
+          _successMessage ?? '密码已重置为身份证件号后六位',
+          textAlign: TextAlign.center,
+        ),
         const SizedBox(height: 18),
         Container(
           padding: const EdgeInsets.all(16),
@@ -657,13 +658,13 @@ class EducationRequiredPasswordChangePage extends StatefulWidget {
 }
 
 class _EducationRequiredPasswordChangePageState
-    extends State<EducationRequiredPasswordChangePage> {
+    extends State<EducationRequiredPasswordChangePage>
+    with AuthVisibilityGuard<EducationRequiredPasswordChangePage> {
   final _oldPasswordCtrl = TextEditingController();
   final _newPasswordCtrl = TextEditingController();
   final _confirmPasswordCtrl = TextEditingController();
   final _hintCtrl = TextEditingController();
   bool _submitting = false;
-  bool _showPasswords = false;
   String? _error;
 
   @override
@@ -764,43 +765,37 @@ class _EducationRequiredPasswordChangePageState
                     ),
                   ),
                   const SizedBox(height: 18),
-                  TextField(
+                  AuthTextField(
                     controller: _oldPasswordCtrl,
                     enabled: !_submitting,
-                    obscureText: !_showPasswords,
-                    autocorrect: false,
-                    enableSuggestions: false,
+                    obscureText: !showSensitiveValue,
                     decoration: const InputDecoration(
                       labelText: '旧密码（临时密码）',
                       prefixIcon: Icon(Icons.lock_clock_outlined),
                     ),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
+                  AuthTextField(
                     controller: _newPasswordCtrl,
                     enabled: !_submitting,
-                    obscureText: !_showPasswords,
-                    autocorrect: false,
-                    enableSuggestions: false,
+                    obscureText: !showSensitiveValue,
                     decoration: const InputDecoration(
                       labelText: '新密码',
                       prefixIcon: Icon(Icons.lock_reset),
                     ),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
+                  AuthTextField(
                     controller: _confirmPasswordCtrl,
                     enabled: !_submitting,
-                    obscureText: !_showPasswords,
-                    autocorrect: false,
-                    enableSuggestions: false,
+                    obscureText: !showSensitiveValue,
                     decoration: const InputDecoration(
                       labelText: '确认新密码',
                       prefixIcon: Icon(Icons.verified_user_outlined),
                     ),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
+                  AuthTextField(
                     controller: _hintCtrl,
                     enabled: !_submitting,
                     decoration: const InputDecoration(
@@ -815,10 +810,10 @@ class _EducationRequiredPasswordChangePageState
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('显示密码'),
-                    value: _showPasswords,
+                    value: showSensitiveValue,
                     onChanged: _submitting
                         ? null
-                        : (value) => setState(() => _showPasswords = value),
+                        : (value) => setState(() => showSensitiveValue = value),
                   ),
                   Text(
                     '新密码和密码提示只会提交给学校；应用仅在学校明确返回修改成功后保存最终新密码。',

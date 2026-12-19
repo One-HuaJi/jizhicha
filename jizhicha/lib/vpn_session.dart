@@ -62,6 +62,27 @@ enum VpnFailure {
   /// 网关响应超时（通常可重试）。
   gatewayTimeout,
 
+  /// Windows 无法设置到网关的路由，或无法绑定物理网卡。
+  gatewayRoute,
+
+  /// 未收到明确的账号拒绝，认证过程本身未完成。
+  gatewayAuthentication,
+
+  /// 网关会话或校园网地址协商未完成。
+  gatewaySession,
+
+  /// 网关证书无法验证，不应自动重试。
+  gatewayCertificate,
+
+  /// 加密通道建立失败，原因可能与证书无关。
+  secureChannel,
+
+  /// Windows 加速器运行库缺失或不可用。
+  acceleratorUnavailable,
+
+  /// Windows 虚拟网卡或校园路由配置失败。
+  adapterSetup,
+
   /// 隧道已停止 / 未建立。
   tunnelStopped,
 
@@ -96,6 +117,21 @@ extension VpnFailureText on VpnFailure {
             '若确认无误仍失败，通常是学号尚未在教务系统录入或开通，请联系辅导员处理';
       case VpnFailure.gatewayTimeout:
         return '学校网关响应超时，请稍候重试';
+      case VpnFailure.gatewayRoute:
+        return 'Windows 无法通过当前网卡连接学校网关。请先检查 Wi-Fi 或有线网络。'
+            '如果开启了 FlClash 等代理软件的 TUN 模式，可暂时关闭该模式后重试。';
+      case VpnFailure.gatewayAuthentication:
+        return '未能与学校网关完成认证。请检查网络连接，稍后重试。';
+      case VpnFailure.gatewaySession:
+        return '学校网关未能完成校园网连接设置，请稍后重新连接。';
+      case VpnFailure.gatewayCertificate:
+        return '无法验证学校网关的证书，已停止连接。请切换到可信网络，并检查稽之查是否有更新。';
+      case VpnFailure.secureChannel:
+        return '无法与学校网关建立加密连接，请检查网络后重试。';
+      case VpnFailure.acceleratorUnavailable:
+        return '无法加载校园加速器组件。请重新完整解压 Windows 压缩包，再运行 jizhicha.exe。';
+      case VpnFailure.adapterSetup:
+        return 'Windows 未能配置校园网虚拟网卡。请确认已允许管理员权限，再重新连接。';
       case VpnFailure.tunnelStopped:
         return '校园网连接已断开，请重新连接';
       case VpnFailure.adapterBusy:
@@ -118,7 +154,14 @@ extension VpnFailureText on VpnFailure {
     switch (this) {
       case VpnFailure.badCredentials:
       case VpnFailure.permissionDenied:
+      case VpnFailure.gatewayCertificate:
+      case VpnFailure.acceleratorUnavailable:
         return false;
+      case VpnFailure.gatewayRoute:
+      case VpnFailure.gatewayAuthentication:
+      case VpnFailure.gatewaySession:
+      case VpnFailure.secureChannel:
+      case VpnFailure.adapterSetup:
       case VpnFailure.gatewayTimeout:
       case VpnFailure.tunnelStopped:
       case VpnFailure.adapterBusy:
@@ -128,6 +171,37 @@ extension VpnFailureText on VpnFailure {
         return true;
     }
   }
+
+  /// Windows 单次点击内的即时重试次数。后台保活另按 [isRetryable] 退避。
+  int get windowsRetryCount => switch (this) {
+    VpnFailure.adapterBusy => 2,
+    VpnFailure.gatewayUnreachable || VpnFailure.gatewayTimeout => 1,
+    _ => 0,
+  };
+}
+
+/// Windows FFI 的失败阶段与错误文本一起判定。只向上层传递枚举，
+/// 原生错误可能包含路径、网卡地址、证书指纹或服务端返回的详情。
+VpnFailure? windowsVpnFailureFromStatus(Map<String, dynamic> status) {
+  if (status['connected'] == true) return null;
+  final stage = status['stage'];
+  if (stage is! String ||
+      (!stage.endsWith('_error') && stage != 'tunnel_stopped')) {
+    return null;
+  }
+  if (stage == 'route_error') return VpnFailure.gatewayRoute;
+  final kind = classifyVpnError(status['error'] ?? '');
+  if (kind != VpnFailure.unknown) return kind;
+  // 同一个 sac_error 可能是拒绝、证书错误或网络异常，不能一律归为密码错误。
+  return switch (stage) {
+    'sac_error' => VpnFailure.gatewayAuthentication,
+    'session_error' || 'nc_error' => VpnFailure.gatewaySession,
+    'tls_error' => VpnFailure.secureChannel,
+    'adapter_error' => VpnFailure.adapterSetup,
+    'ffi_error' => VpnFailure.acceleratorUnavailable,
+    'tunnel_stopped' => VpnFailure.tunnelStopped,
+    _ => VpnFailure.unknown,
+  };
 }
 
 /// 把任意异常归类成 [VpnFailure]。
@@ -136,19 +210,32 @@ extension VpnFailureText on VpnFailure {
 /// 是文本形式的），归类之后全项目都按枚举判断。旧代码是在**多个决策点**
 /// 反复匹配子串，那才是脆弱的根源。
 VpnFailure classifyVpnError(Object error) {
+  if (error is VpnFailure) return error;
   final m = '$error'.toLowerCase();
   if (m.contains('wintunstartsession failed') ||
       m.contains('failed to create wintun adapter')) {
     return VpnFailure.adapterBusy;
   }
-  if (m.contains('no physical ipv4 default route')) {
-    return VpnFailure.gatewayUnreachable;
-  }
   if (m.contains('0x020004ab') || m.contains('sac login rejected')) {
     return VpnFailure.badCredentials;
   }
-  if (m.contains('gateway session setup timed out')) {
-    return VpnFailure.gatewayTimeout;
+  // 物理网卡绑定也可能在认证或 TLS 阶段失败，不能只检查 route_error。
+  if (m.contains('no physical ipv4 default route') ||
+      m.contains('gateway route') ||
+      m.contains('failed to bind gateway socket to physical interface') ||
+      m.contains('failed to bind gateway socket to physical address')) {
+    return VpnFailure.gatewayRoute;
+  }
+  if (m.contains('spki') ||
+      m.contains('gateway certificate') ||
+      m.contains('tls error: cert ') ||
+      (m.contains('tls error:') && m.contains('certificate'))) {
+    return VpnFailure.gatewayCertificate;
+  }
+  if (m.contains('找不到 wintun.dll') ||
+      m.contains('failed to load dynamic library') &&
+          m.contains('huse_vpn_ffi.dll')) {
+    return VpnFailure.acceleratorUnavailable;
   }
   // 注意：这几个匹配键与抛错处/文案是**耦合**的，改文案必须同步改这里。
   if (m.contains('尚未获取到校园网地址')) return VpnFailure.noVirtualIp;
@@ -157,7 +244,7 @@ VpnFailure classifyVpnError(Object error) {
   if (m.contains('网络授权') || m.contains('系统网络授权')) {
     return VpnFailure.permissionDenied;
   }
-  if (m.contains('timeout') || m.contains('超时')) {
+  if (m.contains('timeout') || m.contains('timed out') || m.contains('超时')) {
     return VpnFailure.gatewayTimeout;
   }
   return VpnFailure.unknown;
@@ -198,13 +285,12 @@ class _LauncherAdapter implements CampusVpnLauncherAdapter {
     required String password,
     String? authSource,
     void Function(String message)? onProgress,
-  }) =>
-      _inner.connect(
-        username: username,
-        password: password,
-        authSource: authSource,
-        onProgress: onProgress,
-      );
+  }) => _inner.connect(
+    username: username,
+    password: password,
+    authSource: authSource,
+    onProgress: onProgress,
+  );
 
   @override
   Future<void> disconnect() => _inner.disconnect();
@@ -376,7 +462,7 @@ class VpnSession extends ChangeNotifier {
 
   /// 重新探测当前链路是否仍然可用，用于健康检查。
   ///
-  /// 返回 false 时**不会**自动重连，只是把状态纠正为 [VpnPhase.idle] —— 
+  /// 返回 false 时**不会**自动重连，只是把状态纠正为 [VpnPhase.idle] ——
   /// 是否重连由调用方（健康检查）决定，见 [CampusEnvironmentController]。
   Future<bool> recheck() async {
     if (_phase != VpnPhase.online && _phase != VpnPhase.tunnelUp) return false;

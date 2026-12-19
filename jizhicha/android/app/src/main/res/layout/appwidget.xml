@@ -11,7 +11,7 @@
         android:id="@+id/widget_title"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="下一节课"
+        android:text="稽之查"
         android:textColor="@color/widget_title"
         android:textSize="11sp"
         android:textStyle="bold" />
@@ -21,7 +21,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
-        android:text="08:20"
+        android:text=""
         android:textColor="@color/widget_time"
         android:textSize="20sp"
         android:textStyle="bold" />
@@ -31,7 +31,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
-        android:text="高等数学"
+        android:text="等待刷新"
         android:textColor="@color/widget_name"
         android:textSize="15sp"
         android:textStyle="bold" />
@@ -41,7 +41,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
-        android:text="张三 · 一教101"
+        android:text=""
         android:textColor="@color/widget_detail"
         android:textSize="12sp" />
 </LinearLayout>

@@ -11,9 +11,12 @@ import 'package:ffi/ffi.dart' as ffi_utils;
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'credential_store.dart';
-// `classifyVpnError` 与 `VpnFailure` 枚举来自状态机；错误文案（`message`）由
-// UI 层通过 `VpnFailureText` 取，这里不再需要引入该扩展名。
-import 'vpn_session.dart' show VpnFailure, classifyVpnError;
+import 'vpn_session.dart'
+    show
+        VpnFailure,
+        VpnFailureText,
+        classifyVpnError,
+        windowsVpnFailureFromStatus;
 
 typedef _ConnectNative =
     ffi.Int32 Function(
@@ -158,20 +161,6 @@ class CampusVpnLauncher {
 
   Future<void> start() async => _bindings.ensureLoaded();
 
-  // 错误归类统一走 `vpn_session.dart` 的 `classifyVpnError`，避免同一批
-  // 英文子串在本文件与 UI 层各匹配一次（改造前就是那样，改文案会静默
-  // 破坏重试策略）。
-  bool _isWintunCleanupFailure(Object error) =>
-      classifyVpnError(error) == VpnFailure.adapterBusy;
-
-  bool _isTransientWindowsFailure(Object error) {
-    final kind = classifyVpnError(error);
-    return kind == VpnFailure.adapterBusy ||
-        kind == VpnFailure.gatewayUnreachable ||
-        kind == VpnFailure.badCredentials ||
-        kind == VpnFailure.gatewayTimeout;
-  }
-
   /// 获取当前隧道状态。读取失败时视为未连接，避免状态接口异常阻断页面跳转。
   Future<Map<String, dynamic>?> currentStatus() async {
     try {
@@ -200,12 +189,14 @@ class CampusVpnLauncher {
       );
       if (result != 0) throw '校园加速器启动参数无效，请重试';
       final deadline = DateTime.now().add(const Duration(seconds: 60));
-      Object? lastError;
+      VpnFailure? lastError;
       while (DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 350));
         final status = _bindings.status();
-        final message = status['message']?.toString();
-        if (message != null && message.isNotEmpty) onProgress?.call(message);
+        final failure = windowsVpnFailureFromStatus(status);
+        if (failure != null) throw failure;
+        // 屏幕上只显示已知阶段的固定提示，避免透传原生诊断信息。
+        onProgress?.call(vpnProgressLabel(status['stage']));
         if (status['connected'] == true) {
           // 隧道刚标记 connected 时，原生层有时还没把虚拟 IP 填进 status。
           // 探测 HttpClient 必须绑定这个虚拟 IP 才能避开 FlClash TUN，
@@ -231,17 +222,10 @@ class CampusVpnLauncher {
         }
         final error = status['error']?.toString();
         if (error != null && error.isNotEmpty) {
-          lastError = error;
-          final stage = status['stage']?.toString() ?? '';
-          if (stage.endsWith('_error') ||
-              stage == 'ffi_error' ||
-              stage == 'tunnel_stopped') {
-            throw error;
-          }
+          lastError = classifyVpnError(error);
         }
       }
-      // 不把内部阶段名（sac/session/tls/nc_auth）显示给用户：看不懂也没法行动。
-      throw lastError ?? '校园网连接超时，请重试';
+      throw lastError ?? VpnFailure.gatewayTimeout;
     } finally {
       ffi_utils.calloc.free(userPointer);
       ffi_utils.calloc.free(passwordPointer);
@@ -271,21 +255,7 @@ class CampusVpnLauncher {
     while (DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 350));
       final status = await _bindings.androidStatus();
-      final message = status['message']?.toString();
-      if (message != null && message.isNotEmpty) {
-        onProgress?.call(message);
-      } else {
-        // 原生还没产出 message：把状态的**脱敏摘要**当作进度显示，
-        // 让"卡在连接中"在屏幕上可诊断（MIUI 会吞掉 release 包的日志输出，
-        // 所以只能靠屏幕）。
-        //
-        // 🔴 必须脱敏：这段文案会经 `onProgress` 直接渲染到**屏幕**上
-        // （`vpn_setup_page.dart` / `campus_navigator_page.dart`），
-        // 而原始 status 里带 `username`（真实学号）与 `virtual_ip`
-        // （本次会话的校园网地址）—— 那是用户可见内容，会被截图或旁人看到。
-        // 字段白名单与 Kotlin 侧 `redactStatus()` 保持一致。
-        onProgress?.call('原生状态：${_redactStatusForDisplay(status)}');
-      }
+      onProgress?.call(vpnProgressLabel(status['stage']));
       if (status['connected'] == true) {
         // 隧道刚标记 connected 时，原生层有时还没把虚拟 IP 填进 status。
         // 探测 HttpClient 必须绑定这个虚拟 IP 才能避开 FlClash TUN，
@@ -357,15 +327,15 @@ class CampusVpnLauncher {
         onProgress: onProgress,
       );
     } catch (firstError) {
-      if (!_isTransientWindowsFailure(firstError)) rethrow;
+      var lastFailure = classifyVpnError(firstError);
+      final retryCount = lastFailure.windowsRetryCount;
+      if (retryCount == 0) throw lastFailure;
 
       // 非正常退出时，Wintun 的会话和学校网关会短暂处于清理状态。此前
       // disconnect() 只等待 connected=false，可能在原生任务尚未真正释放
       // 适配器前就再次发起连接，进而出现 WintunStartSession failed。
       // 现在等待 Rust 侧状态回到 idle 后再重试；Wintun 类错误多给一次
       // 清理机会，真实密码错误则不会进入这个分支。
-      Object lastError = firstError;
-      final retryCount = _isWintunCleanupFailure(firstError) ? 2 : 1;
       for (var retry = 0; retry < retryCount; retry++) {
         onProgress?.call('正在清理上次连接，请稍候…');
         try {
@@ -385,17 +355,12 @@ class CampusVpnLauncher {
           );
           return;
         } catch (error) {
-          lastError = error;
-          if (!_isTransientWindowsFailure(error)) rethrow;
+          lastFailure = classifyVpnError(error);
+          if (lastFailure.windowsRetryCount == 0) throw lastFailure;
         }
       }
 
-      // 仍无法创建会话时，向用户解释为可操作的信息，而不暴露 Wintun
-      // 内部错误。下一次认证会使用已经完成清理的适配器状态。
-      if (_isWintunCleanupFailure(lastError)) {
-        throw '上次没有正常下线，请再认证一次';
-      }
-      throw lastError;
+      throw lastFailure;
     }
   }
 
@@ -489,21 +454,14 @@ class CampusVpnLauncher {
   }
 }
 
-/// 把原生 status 压成**可安全显示在屏幕上**的摘要。
-///
-/// 🔴 为什么必须脱敏：这个字符串会由调用方通过 `onProgress` 直接渲染到
-/// **屏幕**上（`vpn_setup_page.dart` / `campus_navigator_page.dart`），
-/// 而原生 status 里带 `username`（真实学号）与 `virtual_ip`（本次会话的
-/// 校园网地址）。那是**用户可见内容**，会被截图或被旁人看到 —— 不能因为
-/// 要在屏幕上做诊断，就把隐私显示出来。
-///
-/// 字段白名单与 Kotlin 侧 `redactStatus()` 保持一致：只留排查"卡在哪一步"
-/// 真正需要的 connected / stage / error / warning。
-String _redactStatusForDisplay(Map<String, dynamic> status) {
-  const keep = <String>['connected', 'stage', 'error', 'warning'];
-  final safe = <String, dynamic>{};
-  for (final key in keep) {
-    if (status.containsKey(key)) safe[key] = status[key];
-  }
-  return jsonEncode(safe);
-}
+/// 不转发原生消息、警告或错误原文到屏幕/日志。
+String vpnProgressLabel(Object? stage) => switch (stage) {
+  'starting' => '正在启动校园加速器…',
+  'sac' => '正在向学校网关认证…',
+  'ticket' || 'session' => '正在建立校园网会话…',
+  'tls' => '正在建立加密连接…',
+  'nc_auth' => '正在获取校园网地址…',
+  'adapter' || 'awaiting_tun' => '正在配置校园网虚拟网卡…',
+  'connected' => '已连接校园网',
+  _ => '正在连接校园网…',
+};

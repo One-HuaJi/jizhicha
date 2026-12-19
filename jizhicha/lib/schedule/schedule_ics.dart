@@ -12,6 +12,7 @@ import '../schedule_time.dart';
 ///
 /// [courses] 为教务系统解析出的课程列表。
 /// [term] 为对应学期（如 '2026-2027-1'）。
+/// [semesterStart] 为课表正在使用的开学日期，省略时按学期查校历。
 /// [mode] 为作息时间模式（默认自动）。
 /// [peakShift] 为真时启用错峰上课表（设置页开关）：第 3、4 小节改为按该课楼栋取
 /// A/B 组的错峰时刻（[SchedulePeakShift.groupForRoom]），其余小节不受影响。
@@ -19,11 +20,14 @@ import '../schedule_time.dart';
 String generateScheduleIcs({
   required List<Map<String, String>> courses,
   required String term,
+  DateTime? semesterStart,
   ScheduleTimeMode mode = ScheduleTimeMode.automatic,
   bool peakShift = false,
 }) {
-  final startDate = AcademicCalendar.termStartDates[term] ??
-      (term.contains('-1') ? DateTime(2026, 9, 7) : DateTime(2026, 3, 1));
+  final startDate = semesterStart ?? AcademicCalendar.termStartDates[term];
+  if (startDate == null) {
+    throw ArgumentError('缺少该学期的开学日期，无法确定上课日期');
+  }
 
   // 确保基准开学日是周一（1 = Monday）
   final termMonday = startDate.subtract(Duration(days: startDate.weekday - 1));
@@ -51,7 +55,18 @@ String generateScheduleIcs({
     final dayStr = course['day']?.trim() ?? '';
     final timeStr = course['time']?.trim() ?? '';
 
-    final dayOfWeek = int.tryParse(dayStr) ?? 1; // 1 = 周一, 7 = 周日
+    // 教务解析器写入中文星期，旧缓存和外部调用也可能传入 1–7。
+    final dayOfWeek = switch (dayStr.replaceFirst('星期', '周')) {
+      '周一' => DateTime.monday,
+      '周二' => DateTime.tuesday,
+      '周三' => DateTime.wednesday,
+      '周四' => DateTime.thursday,
+      '周五' => DateTime.friday,
+      '周六' => DateTime.saturday,
+      '周日' || '周天' => DateTime.sunday,
+      _ => int.tryParse(dayStr),
+    };
+    if (dayOfWeek == null || dayOfWeek < 1 || dayOfWeek > 7) continue;
     final sublessons = ScheduleTimeTable.sublessonNumbers(timeStr);
     if (sublessons.isEmpty) continue;
 

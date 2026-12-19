@@ -25,6 +25,8 @@ if (-not [string]::IsNullOrWhiteSpace($userHome)) {
 $env:CARGO_ENCODED_RUSTFLAGS = $remapFlags -join [char]31
 
 & $CargoExecutable build `
+    --locked `
+    --target-dir (Join-Path $WorkspacePath 'target') `
     --manifest-path $ManifestPath `
     --package huse-vpn-ffi `
     --release

@@ -1,0 +1,54 @@
+name: windows-release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.98.1'
+          targets: x86_64-pc-windows-msvc
+
+      - name: 验证 Windows 网卡选择和本机回环连接
+        working-directory: jizhicha/huse-vpn-next
+        run: cargo test --locked -p huse-vpn-core gateway_windows
+
+      - name: 校验工作区和版本，构建并检查 Windows x64 便携包
+        shell: pwsh
+        env:
+          PUB_CACHE: C:\build\pub-cache
+        run: |
+          $changes = git status --porcelain
+          if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Expected a clean checkout.' }
+          $params = @{}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $params.Version = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          ./jizhicha/tool/build_release_sanitized.ps1 -Target windows-x64 -OutDir ./dist @params
+
+      # 手动发布仍须由维护者确认。这里只保留校验成功的 ZIP。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-windows-x64
+          path: dist/jizhicha-v*-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

@@ -28,7 +28,6 @@ class CampusVpnService : VpnService() {
         private const val EXTRA_AUTH_SOURCE = "auth_source"
         private const val CHANNEL_ID = "huse-campus-vpn"
         private const val NOTIFICATION_ID = 2608
-        /// logcat 统一 tag：debug 日志与 release 状态跃迁共用。
         private const val TAG = "JizhichaVpn"
         private const val POLL_MS = 250L
         // Once connected, native status only needs a health poll; polling at
@@ -38,21 +37,6 @@ class CampusVpnService : VpnService() {
 
         @Volatile
         private var cachedStatus = "{\"connected\":false,\"stage\":\"idle\"}"
-
-        /// release 包是否允许输出调试日志（等价于 `BuildConfig.DEBUG`）。
-        ///
-        /// ⚠️ 刻意**不用** `BuildConfig`：本模块没有开启
-        /// `buildFeatures.buildConfig`（构建脚本里没有该配置，构建产物中也没有
-        /// 应用自身的 BuildConfig.java，只有插件模块有），直接引用会编译失败。
-        /// `ApplicationInfo.FLAG_DEBUGGABLE` 与 `BuildConfig.DEBUG` 语义一致，
-        /// 且改动完全落在本文件内，不必动构建脚本。
-        /// 由 [onCreate] 按当前进程的可调试标志赋值。
-        @Volatile
-        private var debugLogging = false
-
-        /// 最近一条**已经输出过**的脱敏状态，用于 release 下只记录状态跃迁。
-        @Volatile
-        private var lastLoggedStatus: String? = null
 
         fun startConnect(context: Context, username: String, password: String, authSource: String) {
             val intent = Intent(context, CampusVpnService::class.java).apply {
@@ -78,49 +62,15 @@ class CampusVpnService : VpnService() {
         fun status(): String = cachedStatus
 
         fun permissionRequestCode(): Int = VPN_PERMISSION_REQUEST
+    }
 
-        private fun updateStatus(value: String) {
-            cachedStatus = value
-            // ⚠️ 必须脱敏：原生 status 里带 `username`（真实学号）与
-            // `virtual_ip`（会话级虚拟地址），项目红线禁止把它们写进日志。
-            // 健康轮询续上之后，本方法从"一条连接只走几次"变成
-            // "每 5 秒走一次"，不脱敏等于把学号按 5 秒一条刷进 logcat。
-            val redacted = redactStatus(value)
-            if (debugLogging) {
-                // debug 包：每条状态都记（含 5 秒健康心跳），本地排查最省事。
-                android.util.Log.d(TAG, "status=$redacted")
-                return
-            }
-            // release 包：**不输出**逐条心跳 —— 每 5 秒一条属于调试噪音，
-            // release 包不该带。但"卡在连接中"仍然必须只靠 logcat 就能判断，
-            // 因此只在脱敏状态**真正发生变化**时记一条：一条连接通常只有几次
-            // 跃迁（idle → tls → nc_auth → awaiting_tun → connected），
-            // 量级极小，且 redactStatus 已保证不含学号/虚拟 IP。
-            if (redacted != lastLoggedStatus) {
-                lastLoggedStatus = redacted
-                android.util.Log.i(TAG, "status=$redacted")
-            }
-        }
+    // 未开启 BuildConfig 生成，按实际应用的可调试标志决定是否允许诊断。
+    private var debugLogging = false
 
-        /// 只保留诊断真正需要的字段（connected / stage / error / warning）。
-        ///
-        /// 刻意丢掉 username、virtual_ip、message、routes、sac：它们要么是
-        /// 隐私数据，要么是给 UI 看的文案，对"卡在哪个阶段"的排查没有帮助。
-        private fun redactStatus(value: String): String {
-            return runCatching {
-                val json = JSONObject(value)
-                JSONObject().apply {
-                    put("connected", json.optBoolean("connected", false))
-                    put("stage", json.optString("stage"))
-                    json.optString("error")
-                        .takeIf { it.isNotBlank() }
-                        ?.let { put("error", it) }
-                    json.optString("warning")
-                        .takeIf { it.isNotBlank() }
-                        ?.let { put("warning", it) }
-                }.toString()
-            }.getOrElse { "unparsable" }
-        }
+    private fun updateStatus(value: String) {
+        // Flutter 状态机仍使用完整快照。日志只能经过固定字段与阶段白名单。
+        cachedStatus = value
+        vpnStatusLogLine(debugLogging, value)?.let { android.util.Log.d(TAG, it) }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -157,16 +107,11 @@ class CampusVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        // 日志开关按「当前包是否可调试」判定（等价于 BuildConfig.DEBUG）：
-        // debug 包全量输出，release 包只保留状态跃迁那几条。
         debugLogging = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (debugLogging) {
-            android.util.Log.d(TAG, "onStartCommand action=${intent?.action}")
-        }
         when (intent?.action) {
             ACTION_CONNECT -> {
                 // 文案统一（见 HANDOFF §9.12）：连的是「校园网」，用的是「校园加速器」这个功能。
@@ -232,12 +177,6 @@ class CampusVpnService : VpnService() {
         // nativeDisconnect() here as well only added a second native lock round
         // trip on the setup path.
         val result = nativePrepare(username, password, source)
-        if (debugLogging) {
-            // 纯调试值：失败时下方 terminalFailure 会把
-            // "native prepare failed ($result)" 写进脱敏 status，
-            // release 包靠状态跃迁日志就能看到，不必再单独打一条。
-            android.util.Log.d(TAG, "nativePrepare=$result")
-        }
         if (result != 0) {
             terminalFailure("native_error", "native prepare failed ($result)")
             return
@@ -345,7 +284,6 @@ class CampusVpnService : VpnService() {
                     val server = dnsServers.optString(index)
                     if (server.isBlank()) continue
                     runCatching { builder.addDnsServer(server) }
-                        .onFailure { android.util.Log.w(TAG, "ignoring invalid DNS server from Gateway") }
                 }
             }
             val descriptor = builder.establish()

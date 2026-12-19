@@ -63,6 +63,8 @@ function Add-Fixture {
 $repo = New-TempRepo
 try {
     Add-Fixture -Repo $repo -Name 'one_line.dart' -Content ('// 学号 ' + $badId)
+    $local = Invoke-Gate -Repo $repo
+    Assert-Case 'default output hides the value' ($local.ExitCode -eq 1 -and -not $local.Output.Contains($badId))
     $r = Invoke-Gate -Repo $repo -Redact
     Assert-Case 'single-line file is scanned' ($r.ExitCode -eq 1) ('exit=' + $r.ExitCode)
     Assert-Case 'redacted output hides the value' (-not $r.Output.Contains($badId))
@@ -92,6 +94,17 @@ try {
     Add-Fixture -Repo $repo -Name 'blob.bin' -Content ('// 学号 ' + $badId)
     $r = Invoke-Gate -Repo $repo -Redact
     Assert-Case 'non-text extension skipped' ($r.ExitCode -eq 0) ('exit=' + $r.ExitCode)
+} finally { Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue }
+
+# 真实账号目录常见于 Flutter 异常与 JSON 日志，测试仅拼接合成路径。
+$repo = New-TempRepo
+try {
+    $sample = 'C:' + '\Users\' + 'demo-fixture\app'
+    Add-Fixture -Repo $repo -Name 'paths.dart' -Content ($sample + [Environment]::NewLine + $sample.Replace('\', '\\'))
+    $r = Invoke-Gate -Repo $repo
+    Assert-Case 'Windows user paths including escaped paths are detected' ($r.ExitCode -eq 1 -and
+        $r.Output -match 'paths\.dart:1: \[local-path\]' -and $r.Output -match 'paths\.dart:2: \[local-path\]')
+    Assert-Case 'default output hides Windows usernames' (-not $r.Output.Contains('demo-fixture'))
 } finally { Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue }
 
 if ($failures -gt 0) {

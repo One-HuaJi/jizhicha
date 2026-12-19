@@ -63,11 +63,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final result = await checkForUpdate();
     if (!mounted) return;
     if (result is UpdateCheckOk) {
-      setState(
-        () => _versionStatus = result.hasUpdate
-            ? '有新版本 v${result.version}'
-            : '已是最新版本',
-      );
+      setState(() => _versionStatus = result.statusText);
     } else {
       setState(() => _versionStatus = '检测失败');
     }
@@ -88,12 +84,10 @@ class _SettingsPageState extends State<SettingsPage> {
         final hasUpdate = result.hasUpdate;
         setState(() {
           _versionChecking = false;
-          _versionStatus = hasUpdate
-              ? '有新版本 v${result.version}'
-              : '已是最新版本';
+          _versionStatus = result.statusText;
         });
         if (hasUpdate) {
-          await showUpdateDialog(context, result.version, result.downloadUrl);
+          await showUpdateDialog(context, result);
         } else {
           ScaffoldMessenger.of(
             context,
@@ -224,8 +218,6 @@ class _SettingsPageState extends State<SettingsPage> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const SizedBox(height: 18),
-
           // ==================== 外观设置 ====================
           _buildSectionHeader(Icons.palette, '外观'),
           Card(
@@ -244,7 +236,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           children: [
                             Text('外观颜色'),
                             SizedBox(height: 3),
-                            Text('跟随系统（默认），也可以手动选择浅色或深色'),
+                            Text('默认跟随系统'),
                           ],
                         ),
                       ),
@@ -293,10 +285,10 @@ class _SettingsPageState extends State<SettingsPage> {
               children: [
                 SwitchListTile(
                   title: const Text(
-                    '本周视图（高亮当周）',
+                    '高亮当周课程',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text('在课表中高亮"当前周次"有课的课程，便于一眼看清本周安排。切换后立即应用。'),
+                  subtitle: const Text('突出所选周的课程，保留其他周的课程。'),
                   secondary: Icon(Icons.highlight, color: colorScheme.primary),
                   value: s.highlightCurrentWeek,
                   onChanged: _settings == null
@@ -312,12 +304,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 const Divider(height: 1),
                 SwitchListTile(
                   title: const Text(
-                    '按周筛选（仅显示当周课程）',
+                    '按周筛选',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text(
-                    '已默认开启：切换到某一周后，只显示该周有课的课程，其它周次课程自动隐藏。关闭则显示全部周；切换后立即应用。',
-                  ),
+                  subtitle: const Text('只显示所选周的课程。'),
                   secondary: Icon(Icons.filter_alt, color: colorScheme.primary),
                   value: s.filterByWeek,
                   onChanged: _settings == null
@@ -334,7 +324,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(Icons.event, color: colorScheme.primary),
                   title: const Text('开学日期'),
-                  subtitle: const Text('第一周周一，用于自动计算当前周次'),
+                  subtitle: Text(
+                    AcademicCalendar.parseSemesterStart(s.semesterStartDate) == null
+                        ? '请设置第一周的周一，以便自动计算周次。'
+                        : '按系统日期自动计算本周，可在课表页临时查看其他周。',
+                  ),
                   trailing: TextButton(
                     onPressed: _settings == null
                         ? null
@@ -357,39 +351,12 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: Icon(Icons.date_range, color: colorScheme.primary),
-                  title: const Text('当前周次'),
-                  subtitle: const Text('每学期按20周显示。'),
-                  trailing: DropdownButton<int>(
-                    value: s.currentWeek,
-                    items:
-                        List.generate(
-                              AcademicCalendar.weeksPerAcademicYear,
-                              (i) => i + 1,
-                            )
-                            .map(
-                              (w) => DropdownMenuItem(
-                                value: w,
-                                child: Text('第$w周'),
-                              ),
-                            )
-                            .toList(),
-                    onChanged: _settings == null
-                        ? null
-                        : (v) {
-                            setState(() => _settings!.currentWeek = v!);
-                            _persist(notify: true);
-                          },
-                  ),
-                ),
-                const Divider(height: 1),
-                ListTile(
                   leading: Icon(
                     Icons.view_week_outlined,
                     color: colorScheme.primary,
                   ),
-                  title: const Text('显示筛选'),
-                  subtitle: const Text('课表显示天数'),
+                  title: const Text('课表列数'),
+                  subtitle: const Text('五天模式可横滑查看周末'),
                   trailing: SegmentedButton<bool>(
                     showSelectedIcon: false,
                     style: _scheduleSegmentedStyle(colorScheme),
@@ -412,7 +379,6 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(Icons.text_fields, color: colorScheme.primary),
                   title: const Text('课表文字大小'),
-                  subtitle: const Text('课程字号'),
                   trailing: SegmentedButton<int>(
                     showSelectedIcon: false,
                     style: _scheduleSegmentedStyle(colorScheme),
@@ -469,8 +435,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: const Text(
-                    '只影响第二大节（第 3、4 小节），按课程楼栋分早/晚下课两组；'
-                    '其余小节仍按上面的季节作息。课表、日历导出与桌面小组件同步生效。',
+                    '第 1、2 小节固定从 08:10、09:05 开始，第 3、4 小节按上课楼栋错峰。'
+                    '课表、日历导出与课前提醒同步生效。',
                   ),
                   secondary: Icon(
                     Icons.call_split,
@@ -493,8 +459,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   title: const Text('课程格子底色'),
                   subtitle: Text(
                     s.courseCellFill == ScheduleCellFill.filled
-                        ? '长方形铺满：底色铺满整格，保留格间细线'
-                        : '圆角：历史外观，底色四周留白',
+                        ? '底色铺满，保留分隔线'
+                        : '圆角，四周留白',
                   ),
                   trailing: SegmentedButton<ScheduleCellFill>(
                     showSelectedIcon: false,
@@ -526,10 +492,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     '一屏显示课表',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text(
-                    '把课表行高按可用高度等比压缩，尽量让第一~第五大节在手机上一屏显示；'
-                    '课程太多或字号太大时会自动缩一档字号。关闭后回到内容自然撑高。',
-                  ),
+                  subtitle: const Text('按屏幕高度调整行高和字号。'),
                   secondary: Icon(
                     Icons.fit_screen,
                     color: colorScheme.primary,
@@ -548,9 +511,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     '课程格子彩色',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text(
-                    '按课程名稳定取色，同一门课每次都是同一颜色，便于一眼分辨。默认关闭。',
-                  ),
+                  subtitle: const Text('同名课程使用相同颜色。'),
                   secondary: Icon(
                     Icons.palette_outlined,
                     color: colorScheme.primary,
@@ -581,8 +542,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: const Text(
-                    '关闭（默认）时不在后台自动认证校园网，只有你手动连接、或用需要校内网络的'
-                    '功能时才会连；打开后每次启动与回到前台都会尝试保持连接，掉线自动重连。',
+                    '启动或回到前台时自动连接，掉线后重连。关闭后按需连接。',
                   ),
                   secondary: Icon(
                     Icons.autorenew,
@@ -612,7 +572,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: const Text(
-                    '已默认开启：开启后把得分≥60 归入"已完成"，其余归入"历史补考/重修"。关闭则所有课程混在一起展示。',
+                    '低于 60 分或未通过的课程归入「历史补考/重修」。',
                   ),
                   secondary: Icon(Icons.category, color: colorScheme.primary),
                   value: s.gradeCategoryEnabled,
@@ -629,7 +589,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     '按开课时间（学年）排序',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text('已默认开启：以更大学年为顶，从上往下排序。关闭则按抓取到的原始顺序展示。'),
+                  subtitle: const Text('新学年在前，关闭后保留教务系统的顺序。'),
                   secondary: Icon(Icons.sort, color: colorScheme.primary),
                   value: s.gradeSortByYear,
                   onChanged: _settings == null
@@ -645,7 +605,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     '按学期筛选成绩',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  subtitle: const Text('已默认开启：在成绩页选择“全部学期”或指定学期，只展示对应学期的成绩。'),
+                  subtitle: const Text('可查看全部学期或某一学期的成绩。'),
                   secondary: Icon(
                     Icons.filter_list,
                     color: colorScheme.primary,
@@ -671,9 +631,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 '自动识别验证码',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
-              subtitle: const Text(
-                '默认开启：Android / Windows 会在本机识别验证码并自动填入。识别失败时可直接手动修改。',
-              ),
+              subtitle: const Text('在本机识别并填入，可手动修改。'),
               secondary: Icon(
                 Icons.document_scanner,
                 color: colorScheme.primary,
@@ -785,19 +743,6 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ),
-          const SizedBox(height: 10),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Text(
-              // 原文案「发现 bug 属于特性」是玩笑话且中英混排，正式发布不合适。
-              '本项目仍在持续完善中。遇到问题或想提建议，欢迎在 GitHub 提交 Issue。',
-              style: TextStyle(
-                fontSize: 12,
-                color: colorScheme.onSurfaceVariant,
-              ),
-              textAlign: TextAlign.center,
-            ),
-          ),
         ],
       ),
     );
@@ -872,6 +817,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     final date = DateTime(y, m, d);
                     if (date.year != y || date.month != m || date.day != d) {
                       setInner(() => error = '日期不合法，请检查月和日');
+                      return;
+                    }
+                    if (date.weekday != DateTime.monday) {
+                      setInner(() => error = '请填写第一周的周一');
                       return;
                     }
                     Navigator.pop(ctx, date);

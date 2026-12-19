@@ -24,3 +24,4 @@ zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tun2 = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

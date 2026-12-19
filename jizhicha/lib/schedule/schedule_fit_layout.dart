@@ -1,19 +1,12 @@
-// 课表页职责：「一屏显示」的行高规划（纯计算，无 BuildContext、无 IO）。
-//
-// 为什么是独立库而不是 part 里的私有方法：这是本轮唯一需要"数学正确"的决策
-// （把 N 行压进 H 像素、字号降到哪一档、压缩后还剩几行副文字），作者又要求
-// "第一~第五大节完全显示、不用手动上下滑"。把它做成纯函数，`test/` 里就能
-// **直接**验算（而不是 pump 一个真实课表页去目测），也避免渲染层与测试各写
-// 一套数字（§9.19.5 的既定范式）。
 import '../ui_constants.dart';
 import 'schedule_peak_style.dart';
 
-/// 一次"一屏显示"规划的产物：行高 + 字号档位 + 各行还能留哪些文字。
+/// 整表只规划行高、字号和节次栏。课程内容由各格根据实际宽高和换行决定。
 class ScheduleFitPlan {
   /// 是否真的启用了等高压缩（false ⇒ 按内容自然高度、仍可上下滑）。
   final bool compressed;
 
-  /// 每一行（表头也算一行）的等高像素；[compressed] 为假时是 null。
+  /// 每个数据行的高度；[compressed] 为假时是 null。
   final double? rowHeight;
 
   /// 字号缩放档位（1.0 = 正常；越挤越小，见 [ScheduleFitLayout.textScaleTiers]）。
@@ -25,15 +18,6 @@ class ScheduleFitPlan {
   /// （课表行数太多）。此时刻意**不**继续压缩（再压就看不清了），保留上下滑。
   final bool fits;
 
-  /// 课名允许的最大行数（1 或 2）。压缩态下必须定行数，否则内容一多就把
-  /// 等高行撑破（RenderFlex overflow）。
-  final int nameMaxLines;
-
-  /// 教师 / 教室 / 课块内错峰提示是否还有预算显示。
-  final bool showTeacher;
-  final bool showRoom;
-  final bool showPeakHint;
-
   /// 节次栏的小节时刻 / 「错峰」徽标是否还有预算显示。
   final bool showTimeSub;
   final bool showPeakBadge;
@@ -43,10 +27,6 @@ class ScheduleFitPlan {
     required this.rowHeight,
     required this.textScale,
     required this.fits,
-    required this.nameMaxLines,
-    required this.showTeacher,
-    required this.showRoom,
-    required this.showPeakHint,
     required this.showTimeSub,
     required this.showPeakBadge,
   });
@@ -58,10 +38,6 @@ class ScheduleFitPlan {
     rowHeight: null,
     textScale: 1,
     fits: false,
-    nameMaxLines: 2,
-    showTeacher: true,
-    showRoom: true,
-    showPeakHint: true,
     showTimeSub: true,
     showPeakBadge: true,
   );
@@ -70,8 +46,7 @@ class ScheduleFitPlan {
 /// 「一屏显示」的行高规划器。
 ///
 /// 口径（作者选定）：**不补空大节**，行数由数据决定（`orderedTimes.length + 1`
-/// 行表头），把这一堆行按可用高度等分，字号随行高降档，行内放不下的次要文字
-/// 按优先级丢掉——而不是让用户去上下滑。
+/// 行表头），把这一堆行按可用高度等分，字号随行高降档。
 class ScheduleFitLayout {
   ScheduleFitLayout._();
 
@@ -130,8 +105,6 @@ class ScheduleFitLayout {
   /// - [narrow]：窄屏（用一套更小的基准字号，规划随之变小）；
   /// - [outerTextScale]：系统字号放大系数（课表区域被钳到 ≤1.3），
   ///   必须参与预算，否则大字号用户会被撑出 overflow；
-  /// - [blockPaddingVertical]：[ScheduleCellLayout.textPaddingFor] 的上下内边距合计；
-  /// - [blockBottomMargin]：`ScheduleCellFill.rounded` 下的块下边距（filled 为 0）。
   static ScheduleFitPlan plan({
     required bool enabled,
     required double availableHeight,
@@ -139,8 +112,6 @@ class ScheduleFitLayout {
     required bool narrow,
     int headerRows = 1,
     double outerTextScale = 1.0,
-    double blockPaddingVertical = 12,
-    double blockBottomMargin = 2,
   }) {
     if (!enabled || dataRows <= 0 || availableHeight <= 0) {
       return ScheduleFitPlan.disabled;
@@ -153,9 +124,8 @@ class ScheduleFitLayout {
     // 表头定额（见 [headerRowHeight]），剩下的高度只分给数据行。
     final headerCount = rows - dataRows;
     final headerHeight = headerCount > 0 ? headerRowHeight * scale : 0.0;
-    final usable = availableHeight -
-        headerHeight -
-        separatorThickness * (rows - 1);
+    final usable =
+        availableHeight - headerHeight - separatorThickness * (rows - 1);
     final raw = usable / dataRows;
     // 真能放下 = 等分出来的行高还在可读范围内。压到下限仍排不下时，
     // 说明这张表本身就放不进一屏（行数太多），老老实实保留上下滑。
@@ -163,47 +133,13 @@ class ScheduleFitLayout {
     final rowHeight = raw.clamp(minRowHeight, maxRowHeight).toDouble();
     final textScale = _textScaleFor(rowHeight);
 
-    // ---- 行内预算：课块（课名 + 至多 3 行副文字）----
-    final nameSize = (narrow
-            ? AppDimens.courseNameNarrow
-            : AppDimens.courseNameWide) *
-        textScale *
-        scale;
-    final subSize = (narrow ? AppDimens.courseSubNarrow : AppDimens.courseSubWide) *
-        textScale *
-        scale;
-    const nameHeightFactor = 1.25; // 与课名 TextStyle.height 一致
-    const subHeightFactor = 1.2; // 与副文字 TextStyle.height 一致
-    const lineGap = 2.0; // 每条副文字上方的 Padding(top: 2)
-    final nameLine = nameSize * nameHeightFactor;
-    final subLine = subSize * subHeightFactor;
-    final inner = rowHeight - blockPaddingVertical - blockBottomMargin;
-
-    // 课名：只有在"折两行之后仍放得下至少一行副文字"时才允许折，
-    // 否则压缩态里优先保证课名完整性（单行 + 省略号）。
-    final nameMaxLines = inner >= nameLine * 2 + subLine + lineGap ? 2 : 1;
-    var rest = inner - nameLine * nameMaxLines;
-    var slots = 0;
-    while (slots < 3 && rest >= subLine + lineGap - 0.01) {
-      rest -= subLine + lineGap;
-      slots++;
-    }
-    // 副文字优先级是**显式**的（不靠字面顺序）：错峰提示 > 教师 > 教室。
-    // 错峰提示排在教师前面，是因为它承载"这节课到底几点上下课"这个硬信息，
-    // 而教师/教室在同一门课的所有周次里都是常量，紧的时候先让位。
-    final showPeakHint = slots >= 1;
-    final showTeacher = slots >= 2;
-    final showRoom = slots >= 3;
-
     // ---- 行内预算：节次栏（大节名 + 小节时刻 + 错峰徽标）----
-    final mainSize = (narrow
-            ? AppDimens.timeCellMainNarrow
-            : AppDimens.timeCellMainWide) *
+    final mainSize =
+        (narrow ? AppDimens.timeCellMainNarrow : AppDimens.timeCellMainWide) *
         textScale *
         scale;
-    final timeSubSize = (narrow
-            ? AppDimens.timeCellSubNarrow
-            : AppDimens.timeCellSubWide) *
+    final timeSubSize =
+        (narrow ? AppDimens.timeCellSubNarrow : AppDimens.timeCellSubWide) *
         textScale *
         scale;
     final mainLine = mainSize * 1.25;
@@ -224,10 +160,6 @@ class ScheduleFitLayout {
       rowHeight: rowHeight,
       textScale: textScale,
       fits: fits,
-      nameMaxLines: nameMaxLines,
-      showTeacher: showTeacher,
-      showRoom: showRoom,
-      showPeakHint: showPeakHint,
       showTimeSub: showTimeSub,
       showPeakBadge: showPeakBadge,
     );

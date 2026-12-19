@@ -1,21 +1,45 @@
 import 'dart:async' show runZonedGuarded, unawaited;
+import 'dart:io' show FileSystemException, SocketException;
 
-import 'package:flutter/foundation.dart' show debugPrint, kReleaseMode;
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'app_bootstrap_page.dart';
 import 'campus_environment.dart';
 import 'campus_vpn.dart';
+import 'home_page.dart';
 import 'jwxt_client.dart';
+import 'demo_mode.dart';
 import 'theme.dart';
 
-void main() {
+void main(List<String> args) {
   // 用 runZonedGuarded 包一层：所有未捕获的异步异常都会进 zoneError，
   // 避免被 Flutter 静默吞掉导致 UI 看起来"卡死未响应"。
   runZonedGuarded(
     () {
       WidgetsFlutterBinding.ensureInitialized();
+      FlutterError.onError = (details) {
+        if (kDebugMode) {
+          debugPrint(safeErrorEvent(details.exception, framework: true));
+        }
+      };
+      ErrorWidget.builder = (_) => const ColoredBox(
+        color: Color(0xFF342E29),
+        child: Center(
+          child: Text(
+            '页面暂时无法显示',
+            textDirection: TextDirection.ltr,
+            style: TextStyle(color: Colors.white),
+          ),
+        ),
+      );
+      if (const bool.fromEnvironment('JIZHICHA_DEMO') ||
+          args.contains('--demo')) {
+        // 不初始化全局校园网控制器：其构造函数会恢复凭据和后台保活。
+        runApp(const MyApp(demo: true));
+        return;
+      }
       // 注入加速器源地址回调，避免 campus_vpn.dart 反向依赖 JwxtClient。
       CampusVpnLauncher.onSourceAddressChanged = (ip) {
         JwxtClient().setVpnSourceAddress(ip);
@@ -37,25 +61,16 @@ void main() {
       JwxtClient().tunnelAlive = () => campusEnvironment.acceleratorUp;
       runApp(const MyApp());
     },
-    (e, st) {
-      // Release builds must not emit full exception text + stack traces:
-      // uncaught network/file errors can contain URLs, local paths, student IDs
-      // or backend response text. Keep diagnostics minimal outside debug builds.
-      //
-      // ⚠️ release 下必须**什么都不输出**：`debugPrint` 在 release 包里照样写
-      // stdout（Android 上就是 logcat 的 `flutter` tag），所以旧版在这里打的
-      // 那一行"details suppressed in release"占位文案，本身就已经是
-      // "release 包仍输出调试日志"。占位行不含隐私、但也没有任何诊断价值 ——
-      // 真要看异常文本和堆栈只能靠 debug 包。故 release 直接静默返回。
-      if (kReleaseMode) return;
-      debugPrint('=== [zoneError] 未捕获异步异常: $e');
-      debugPrint('$st');
+    (error, _) {
+      if (kDebugMode) debugPrint(safeErrorEvent(error, framework: false));
     },
   );
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key});
+  const MyApp({this.demo = false, super.key});
+
+  final bool demo;
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -67,22 +82,23 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     themeNotifier.addListener(_onThemeChanged);
-    ThemeService.load();
+    if (!widget.demo) ThemeService.load();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    CampusVpnLauncher.shutdownNow();
+    if (!widget.demo) CampusVpnLauncher.shutdownNow();
     // 全局环境控制器持有 60 秒健康检查定时器，进程退出时一并停掉，
     // 避免测试或热重启场景下定时器继续持有回调。
-    campusEnvironment.dispose();
+    if (!widget.demo) campusEnvironment.dispose();
     themeNotifier.removeListener(_onThemeChanged);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (widget.demo) return;
     if (state == AppLifecycleState.detached) {
       CampusVpnLauncher.shutdownNow();
       return;
@@ -105,9 +121,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       // → `_reconnectSilently()` 内部把关 —— 那两处是唯一的判据来源。例外：
       // 设置里开着总闸、但用户在系统 VPN 授权框上误点过「取消」时，
       // `handleAppResumed()` 会解除本会话的暂停（见 `_clearSuppressionOnResume`）。
-      unawaited(
-        campusEnvironment.handleAppResumed().catchError((Object _) {}),
-      );
+      unawaited(campusEnvironment.handleAppResumed().catchError((Object _) {}));
     }
   }
 
@@ -124,16 +138,30 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       darkTheme: AppTheme.dark,
       themeMode: themeNotifier.value,
       locale: const Locale('zh', 'CN'),
-      supportedLocales: const [
-        Locale('zh', 'CN'),
-        Locale('en', 'US'),
-      ],
+      supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      home: const AppBootstrapPage(),
+      builder: widget.demo ? (_, child) => DemoMode(child: child!) : null,
+      home: widget.demo
+          ? const HomePage(studentId: '')
+          : const AppBootstrapPage(),
     );
   }
+}
+
+/// 只记录可定位的固定类别，错误正文、堆栈、请求地址和响应均不进入控制台。
+String safeErrorEvent(Object error, {required bool framework}) {
+  final kind = switch (error) {
+    FormatException() => 'format',
+    SocketException() => 'network',
+    FileSystemException() => 'storage',
+    FlutterError() => 'flutter',
+    StateError() => 'state',
+    ArgumentError() => 'argument',
+    _ => 'other',
+  };
+  return '[jizhicha] ${framework ? 'framework' : 'async'} error ($kind)';
 }

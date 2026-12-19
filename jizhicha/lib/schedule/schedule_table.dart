@@ -4,7 +4,7 @@ part of 'schedule_page.dart';
 mixin _ScheduleTableSection on _SchedulePageDataSection {
   /// 本次 build 算出来的"一屏显示"行内预算；null = 不压缩（按内容自然高度）。
   ///
-  /// 只存在于单帧渲染期间：`_buildScheduleTable` 先算好，`_buildTimeCell` /
+  /// 只存在于单帧渲染期间：`_buildScheduleTable` 先算好，`ScheduleTimeCell` /
   /// `_buildCourseEntry` 在同一个 build 里读它。刻意**不进** `_scheduleLayout()`
   /// 的缓存键——它由设置与可用高度现算，缓存了反而会拿到上一帧的高度。
   ScheduleFitPlan? _rowPlan;
@@ -13,7 +13,7 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
 
   /// 把课表渲染成 8 列表格：节次(行) × 周一~周日(列)。
   /// 同一格内若有多个课程（如同一时间多门课），会纵向堆叠。
-  Widget _buildScheduleTable() {
+  Widget _buildScheduleTable({required bool pure}) {
     const dayOrder = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
     // 派生布局（筛选 / 节次去重 / 冲突聚类 / 本周高亮）走缓存，见 _scheduleLayout()。
@@ -39,27 +39,28 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
     return LayoutBuilder(
       builder: (context, constraints) {
         final screenWidth = constraints.maxWidth;
-        final isNarrow = MediaQuery.sizeOf(context).shortestSide < 600;
-        final pure =
-            isNarrow &&
-            MediaQuery.orientationOf(context) == Orientation.landscape;
-
-        // 列宽：按实际可用宽度均分，让 7 天始终撑满（横屏也撑满，不再靠左）。
-        // 手机竖屏且关闭七天时才只显示 5 天（周六日横向滑动）。
-        const timeWidth = 34.0;
-        final showWeekend = _s.showWeekend;
-        final visibleDays = (isNarrow && !showWeekend && !pure) ? 5 : 7;
-        final timeCol = isNarrow ? timeWidth : 96.0;
-        final dayWidth = ((screenWidth - timeCol - 8) / visibleDays).clamp(
-          isNarrow ? (visibleDays == 7 ? 40.0 : 48.0) : 70.0,
-          500.0,
-        );
-        final tPad = isNarrow ? 4.0 : 8.0;
+        final isNarrow = pure || screenWidth < 600;
+        final visibleDays = _s.showWeekend ? 7 : 5;
+        final timeCol = isNarrow ? 34.0 : 96.0;
+        final tPad = pure ? 0.0 : (isNarrow ? 4.0 : 8.0);
+        // 五天布局可横向滑到周末，不截掉周六、周日的课程。
+        final dayWidth = ((screenWidth - timeCol - 2 * tPad) / visibleDays)
+            .clamp(
+              isNarrow ? (visibleDays == 7 ? 40.0 : 48.0) : 70.0,
+              double.infinity,
+            );
         final baseHeaderSize = isNarrow
             ? AppDimens.scheduleHeaderNarrow
             : AppDimens.scheduleHeaderWide;
-        final startDate = DateTime.tryParse(_s.semesterStartDate);
-        final weekOffsetDays = (_s.currentWeek - 1) * 7;
+        final startDate = _weekSelection.tableStart;
+        final weekOffsetDays = (_weekSelection.viewedWeek - 1) * 7;
+        final today = DateTime.now();
+        final dates = List<DateTime?>.generate(
+          dayOrder.length,
+          (i) => startDate == null
+              ? null
+              : DateUtils.addDaysToDate(startDate, weekOffsetDays + i),
+        );
         // 「一屏显示」：把**实际行数**（数据行 + 1 行表头，不补空大节）按可用
         // 高度等分压缩，字号随行高降档。决策与验算都在 ScheduleFitLayout(
         // 纯函数，单测直接调)。开关关闭 ⇒ compressed=false，回到改造前的
@@ -72,10 +73,9 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
           dataRows: orderedTimes.length,
           narrow: isNarrow,
           // 课表区域被 clamp 到 1.3 倍，按实际上限做预算（不是按 1.0）。
-          outerTextScale: MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.3),
-          blockPaddingVertical: _courseTextPadding.vertical,
-          blockBottomMargin:
-              ScheduleCellLayout.blockMargin(_s.courseCellFill)?.bottom ?? 0,
+          outerTextScale: MediaQuery.textScalerOf(
+            context,
+          ).scale(1).clamp(1, 1.3),
         );
         _rowPlan = plan.compressed ? plan : null;
         final cellHeight = plan.rowHeight;
@@ -86,8 +86,9 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
         // 表头不需要一整行那么高：压缩态给它一个固定矮高度，省下来的
         // 高度全部让给数据行（见 ScheduleFitLayout.headerRowHeight）。
         final headerCellHeight = plan.compressed
-            ? ScheduleFitLayout.headerRowHeight * plan.textScale
-            : cellHeight;
+            ? ScheduleFitLayout.headerRowHeight *
+                  MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.3)
+            : null;
 
         final tableRows = <TableRow>[];
         for (var rowIndex = 0; rowIndex < orderedTimes.length; rowIndex++) {
@@ -106,7 +107,13 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
             // 需要无色可画时，正确的做法是删掉它，而不是替它找一个能生效的颜色。
             TableRow(
               children: [
-                _buildTimeCell(time, cellHeight, isNarrow),
+                ScheduleTimeCell(
+                  time: time,
+                  mode: _s.scheduleTimeMode,
+                  peakShift: _peakShiftOn,
+                  isNarrow: isNarrow,
+                  plan: _rowPlan,
+                ),
                 for (final d in dayOrder)
                   _buildDayCell(
                     layout.cells[time]?[d] ?? _ScheduleCellData.empty,
@@ -151,64 +158,63 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
                             ),
                           ],
                   ),
-                child: ClipRRect(
-                  borderRadius: pure
-                      ? BorderRadius.zero
-                      : BorderRadius.circular(16),
-                  child: Table(
-                    defaultColumnWidth: FixedColumnWidth(dayWidth),
-                    columnWidths: {0: FixedColumnWidth(timeCol)},
-                    // 同一行（同一个大节）的所有单元格统一拉伸到"该行最高内容"
-                    // 的高度，这样同一大节内的课程块上下边缘对齐，不再是高矮
-                    // 参差的块。
-                    // 用 intrinsicHeight 而不是 fill：fill 不参与行高计算
-                    // （rendering/table.dart 里直接 break），整行会塌成 0 高。
-                    defaultVerticalAlignment:
-                        TableCellVerticalAlignment.intrinsicHeight,
-                    border: TableBorder(
-                      horizontalInside: BorderSide(
-                        color: Theme.of(
-                          widthCtx,
-                        ).colorScheme.outlineVariant.withAlpha(120),
-                        width: 0.6,
-                      ),
-                      verticalInside: BorderSide(
-                        color: Theme.of(
-                          widthCtx,
-                        ).colorScheme.outlineVariant.withAlpha(100),
-                        width: 0.6,
-                      ),
-                    ),
-                    children: [
-                      TableRow(
-                        decoration: BoxDecoration(
+                  child: ClipRRect(
+                    borderRadius: pure
+                        ? BorderRadius.zero
+                        : BorderRadius.circular(16),
+                    child: Table(
+                      defaultColumnWidth: FixedColumnWidth(dayWidth),
+                      columnWidths: {0: FixedColumnWidth(timeCol)},
+                      // 同一行（同一个大节）的所有单元格统一拉伸到"该行最高内容"
+                      // 的高度，这样同一大节内的课程块上下边缘对齐，不再是高矮
+                      // 参差的块。
+                      // 用 intrinsicHeight 而不是 fill：fill 不参与行高计算
+                      // （rendering/table.dart 里直接 break），整行会塌成 0 高。
+                      defaultVerticalAlignment:
+                          TableCellVerticalAlignment.intrinsicHeight,
+                      border: TableBorder(
+                        horizontalInside: BorderSide(
                           color: Theme.of(
                             widthCtx,
-                          ).colorScheme.surfaceContainerHighest.withAlpha(180),
+                          ).colorScheme.outlineVariant.withAlpha(120),
+                          width: 0.6,
                         ),
-                        children: [
-                          _buildHeaderCell(
-                            '节',
-                            fontSize: fSize,
-                            cellHeight: headerCellHeight,
+                        verticalInside: BorderSide(
+                          color: Theme.of(
+                            widthCtx,
+                          ).colorScheme.outlineVariant.withAlpha(100),
+                          width: 0.6,
+                        ),
+                      ),
+                      children: [
+                        TableRow(
+                          decoration: BoxDecoration(
+                            color: Theme.of(widthCtx)
+                                .colorScheme
+                                .surfaceContainerHighest
+                                .withAlpha(180),
                           ),
-                          for (var i = 0; i < dayOrder.length; i++)
+                          children: [
                             _buildHeaderCell(
-                              isNarrow ? dayOrder[i][1] : dayOrder[i],
+                              '节',
                               fontSize: fSize,
-                              sub: _dayDateLabel(
-                                startDate,
-                                weekOffsetDays + i,
-                              ),
                               cellHeight: headerCellHeight,
                             ),
-                        ],
-                      ),
-                      ...tableRows,
-                    ],
+                            for (var i = 0; i < dayOrder.length; i++)
+                              _buildHeaderCell(
+                                isNarrow ? dayOrder[i][1] : dayOrder[i],
+                                fontSize: fSize,
+                                date: dates[i],
+                                isToday: DateUtils.isSameDay(dates[i], today),
+                                cellHeight: headerCellHeight,
+                              ),
+                          ],
+                        ),
+                        ...tableRows,
+                      ],
+                    ),
                   ),
                 ),
-              ),
               ),
             ),
           ),
@@ -220,164 +226,46 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
   Widget _buildHeaderCell(
     String text, {
     double fontSize = 13,
-    String? sub,
+    DateTime? date,
+    bool isToday = false,
     double? cellHeight,
   }) {
+    final scheme = Theme.of(context).colorScheme;
+    final ink = isToday ? scheme.onPrimaryContainer : scheme.onSurface;
     return Container(
       height: cellHeight,
+      color: isToday ? scheme.primaryContainer : null,
       padding: EdgeInsets.symmetric(
         vertical: cellHeight == null ? 8 : 0,
-        horizontal: 4,
+        horizontal: 3,
       ),
       alignment: Alignment.center,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            text,
-            style: TextStyle(
-              fontWeight: FontWeight.w700,
-              fontSize: fontSize,
-              letterSpacing: 0.2,
-            ),
-          ),
-          if (sub != null)
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
             Text(
-              sub,
+              text,
+              semanticsLabel: isToday ? '今天，$text' : null,
               style: TextStyle(
-                fontSize: fontSize - 2,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontWeight: isToday ? FontWeight.w800 : FontWeight.w700,
+                fontSize: fontSize,
+                color: ink,
               ),
             ),
-        ],
-      ),
-    );
-  }
-
-  String? _dayDateLabel(DateTime? startDate, int offsetDays) {
-    if (startDate == null) return null;
-    final d = startDate.add(Duration(days: offsetDays));
-    return '${d.month}/${d.day}';
-  }
-
-  Widget _buildTimeCell(String time, [double? cellHeight, bool isNarrow = false]) {
-    // 例 "第一大节 (01,02小节)" / "第一节 (01,02小节)" → 主行 + 小节行
-    final match = RegExp(
-      r'^(第[一二三四五六七八九十]+(?:大)?节)(?:\s*[（(]([^）)]*)[）)])?',
-    ).firstMatch(time);
-    final rawMain = match?.group(1) ?? time;
-    final legacySub = match?.group(2) ?? '';
-    // 错峰开关打开时，**整列时刻都要按错峰口径算**（作者 2026-11-03：
-    // 错峰表上午第 1、2 小节就是 08:10–08:55 / 09:05–09:50，冬夏一致；
-    // 第 3、4 小节给基准组 B 的时刻）。所以这里必须传 `_peakShiftOn`，
-    // 不能传 `peakShiftCell` —— 后者只表示"这一格要不要显示错峰徽标"，
-    // 若拿它当计算开关，第一大节就会被算成季节表的 08:20（我踩过这个坑）。
-    final peakShiftCell = SchedulePeakStyle.badgeVisible(
-      enabled: _peakShiftOn,
-      time: time,
-    );
-    final sub = ScheduleTimeTable.formatSublessonLines(
-      time,
-      _s.scheduleTimeMode,
-      includeLabels: false,
-      peakShift: _peakShiftOn,
-    );
-    final colorScheme = Theme.of(context).colorScheme;
-    // 能显示几行，由「一屏显示」的行内预算决定（_rowPlan）：
-    //  - 压缩态：按行高算出来的 showTimeSub / showPeakBadge；
-    //  - 非压缩态：回到改造前的口径 —— 有 cellHeight（pure 窄屏横屏）就不显示
-    //    副文字，没 cellHeight 才显示。
-    final plan = _rowPlan;
-    // 压缩态（一屏显示）：节次栏只有约 34px 宽，"第一大节"必然折成两行，
-    // 而行内预算（ScheduleFitLayout）只算了 **一行** 大节名 —— 多出来的
-    // 那一行就是"五大节挤在一起"的直接原因。压缩态只留序号单字。
-    final main = plan == null ? rawMain : _compactPeriodLabel(rawMain);
-    final textScale = plan?.textScale ?? 1.0;
-    final showSub = plan?.showTimeSub ?? (cellHeight == null);
-    final showBadge = plan?.showPeakBadge ?? (cellHeight == null);
-    // 压缩态下行高是定死的，而节次列只有约 34px 宽：完整的
-    // "08:20–09:05" 这种区间串会被折成三行再被 ellipsis 截成
-    // "08:20 - 0…"。所以压缩态只保留「大节起 → 大节止」两行短文本。
-    // 非压缩态维持改造前的口径（原样多行），由纵向滚动兜底。
-    final rawSub = sub.isNotEmpty ? sub : legacySub;
-    // 作者 2026-11-03：节次栏要显示**每个小节自己的**完整区间
-    // （`08:20–09:05` 换行 `09:15–10:00`），而不是"大节起→大节止"。
-    //
-    // 但 34px 的窄列放不下 `08:20–09:05` 这种 11 字符的整行 —— FittedBox 一缩，
-    // 字号只剩约 5px，肉眼几乎看不清（作者："字太小了，允许分段"）。
-    // 所以这里**允许分段**：把区间的连接号换成换行，每行只放 5 个字符
-    // （`08:20` / `09:05`），字号就能保持原尺寸，不再被压缩。
-    final displaySub = rawSub
-        .replaceAll('–', '\n')
-        .replaceAll('—', '\n');
-    final mainSize = (isNarrow
-            ? AppDimens.timeCellMainNarrow
-            : AppDimens.timeCellMainWide) *
-        textScale;
-    final subSize = (isNarrow
-            ? AppDimens.timeCellSubNarrow
-            : AppDimens.timeCellSubWide) *
-        textScale;
-    return Container(
-      height: cellHeight,
-      padding: EdgeInsets.symmetric(
-        vertical: cellHeight == null ? 8 : 0,
-        horizontal: 4,
-      ),
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest.withAlpha(150),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            main,
-            style: TextStyle(
-              fontWeight: FontWeight.w700,
-              fontSize: mainSize,
-              color: colorScheme.onSurface,
-            ),
-          ),
-          if (showSub && displaySub.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            // 已经按 5 字符一段分好行，正常字号就能放下；FittedBox 只作为
-            // 极端情况（超大系统字号）的兜底，平时不参与缩放。
-            // **绝不能用 ellipsis** —— 那会把时刻截成 `08:20 - 0…`（2026-11-01 踩过）。
-            SizedBox(
-              width: double.infinity,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  displaySub,
-                  textAlign: TextAlign.center,
-                  maxLines: 8,
-                  style: TextStyle(
-                    fontSize: subSize,
-                    height: 1.22,
-                    fontWeight: FontWeight.w500,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
+            if (date != null)
+              Text(
+                '${date.month}/${date.day}',
+                style: TextStyle(
+                  fontSize: fontSize - 2,
+                  color: isToday ? ink : scheme.onSurfaceVariant,
                 ),
               ),
-            ),
           ],
-          if (showBadge && peakShiftCell) ...[
-            const SizedBox(height: 2),
-            SchedulePeakBadge(fontSize: subSize * 0.92),
-          ],
-        ],
+        ),
       ),
     );
-  }
-
-
-
-  /// "第一大节" / "第三节" → "一" / "三"（压缩态节次栏只留序号单字）。
-  /// 识别不出来就原样返回，不做猜测。
-  String _compactPeriodLabel(String label) {
-    final m = RegExp(r'^第([一二三四五六七八九十]+)(?:大)?节$').firstMatch(label);
-    return m?.group(1) ?? label;
   }
 
   /// 渲染一个 (节次, 星期) 单元格。
@@ -403,143 +291,110 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
       );
     }
 
-    // 按"周次是否重叠"把同格课程分组：
-    //  - 周次重叠的多门课 → 归为一个"冲突簇"，渲染成可点击的冲突块；
-    //  - 周次不重叠（如 1-10 周与 11-12 周）→ 各自单独正常显示。
     final clusters = data.clusters;
-
-    final children = <Widget>[];
-    var first = true;
-    for (final cluster in clusters) {
-      if (!first) {
-        children.add(
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Divider(
-              height: 1,
-              thickness: 0.5,
-              color: Theme.of(context).colorScheme.outlineVariant,
-            ),
-          ),
-        );
-      }
-      first = false;
-
-      if (cluster.courses.length == 1) {
-        // 把"本簇是否本周"传下去：高亮只作用在课块底色上（见 _buildCourseEntry）。
-        //
-        // 注意这里取的是 **cluster.highlighted**（本簇是否有课在本周），
-        // 而不是"整格是否有课在本周"：同一格里周次不重叠的两门课会各成一个
-        // 块，整格标志会把两块一起点亮，而只有一个块真的本周要上课。
-        children.add(
-          _buildCourseEntry(
+    final padding = _cellPadding(cellHeight);
+    final scheme = Theme.of(context).colorScheme;
+    Widget block(_ScheduleCluster cluster) => cluster.courses.length == 1
+        ? _buildCourseEntry(
             cluster.courses.first,
             isNarrow,
             cluster.highlighted,
-          ),
-        );
-      } else {
-        // 冲突块：把整个簇传进去，它同样**能拿到自己那一簇的高亮标志**
-        // （cluster.highlighted）——具体怎么表现见 _buildConflictCell 的说明。
-        children.add(_buildConflictCell(cluster));
-      }
-    }
+          )
+        : _buildGroupSummary(cluster.courses, conflict: true);
 
-    // 格子底色形状：filled（默认）时 cell 内边距归零，让课块底色铺满整格；
-    // rounded 时保留历史外观。见 [_cellPadding] 关于 pure 模式补偿的说明。
+    // 同一格可能有几门分周上课的课程。等高模式需要给每门课各自的可用
+    // 高度，自然高度模式下 Table 的第一遍布局则不能使用 Expanded。
+    final fixed = cellHeight != null;
+    final tooShort =
+        fixed && (cellHeight - padding.vertical) / clusters.length < 30;
     return Container(
-      padding: _cellPadding(cellHeight),
+      padding: padding,
       height: cellHeight,
-      constraints: cellHeight == null
-          ? BoxConstraints(minHeight: AppDimens.scheduleCellMinHeight)
-          : null,
-      // 整格**不再有任何装饰**。
-      //
-      // 演进过程（用户两次反馈，值得留档）：
-      //   ① 最早是"只画左边"的 3px 主色竖条 —— 像括号残片、还占位置；
-      //   ② 改成整格填充 primaryContainer + 格内课块描边 —— 两个圆角矩形
-      //      嵌套同时发亮，用户反馈"圆框和方框都一起亮，观感很差"；
-      //   ③ 改成整格 2px 琥珀色加粗方框 —— 用户反馈"琥珀色加粗太丑，
-      //      几个框重叠在一起"（相邻高亮格的边框会紧挨成双线，这是按格画框
-      //      无法避免的）。
-      // 最终：**格级不画任何东西**，本周高亮完全交给课块自己的底色深浅
-      // （见 _buildCourseEntry 的 highlighted）。一个元素一个信号，稳定可控。
-      // 顺带：去掉边框后 decoration.padding 不再计入，内容左内缩自然回到 6。
-      // 只有一个课程块时，直接把它作为单元格的子节点返回：在 Table 的
-      // intrinsicHeight 下单元格拿到的是"紧高度"，块自身的圆角底色
-      // 因此能撑满整格，与同一大节的其它块等高。
-      // 若仍套一层 Column，子节点只按内容自然高度布局，装饰又会被缩回去。
-      // 注意：这里不能用 Expanded/Flexible 撑开——intrinsicHeight 的第一遍
-      // 布局高度无界，带 flex 的子节点会直接抛错。
-      child: children.length == 1
-          ? children.single
+      constraints: fixed
+          ? null
+          : const BoxConstraints(minHeight: AppDimens.scheduleCellMinHeight),
+      child: clusters.length == 1
+          ? block(clusters.single)
+          : tooShort
+          ? _buildGroupSummary(courses, conflict: false)
           : Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: children,
+              mainAxisSize: fixed ? MainAxisSize.max : MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < clusters.length; i++) ...[
+                  if (i > 0)
+                    Divider(
+                      height: fixed ? 1 : 5,
+                      thickness: 0.5,
+                      color: scheme.outlineVariant,
+                    ),
+                  if (fixed)
+                    Expanded(child: block(clusters[i]))
+                  else
+                    block(clusters[i]),
+                ],
+              ],
             ),
     );
   }
 
-  /// 同一节次、周次重叠的多门课——冲突块，点击可查看详情。
-  ///
-  /// 入参是整个 [_ScheduleCluster]（而不是裸的课程列表），这样冲突块**能拿到
-  /// 自己那一簇的本周高亮标志** `cluster.highlighted`，不必回头去查"整格"。
-  ///
-  /// 关于这个标志怎么表现，这里的取舍是**刻意不做任何本周着色**：
-  ///  - 冲突块整块铺 errorContainer，"这里撞课了、得自己挑一门"是它唯一的、
-  ///    也是优先级最高的视觉信号；底色的两个色位（primaryContainer /
-  ///    surfaceContainerHighest）是课程块专用的既定配色，冲突块一旦占用，
-  ///    "冲突"这个更强的信息就消失了；
-  ///  - 再叠一层边框或角标，又会破坏本文件反复留档的"一个元素只有一个视觉
-  ///    信号"原则（历史上正是"框套框一起发亮"被用户否掉的）。
-  /// 另外这也意味着**视觉零回归**：旧实现压根没把高亮传进冲突块
-  /// （`_buildConflictCell` 只收一个裸列表，格级标志到不了这里），
-  /// 所以冲突块过去不会亮、现在依然不会亮。
-  /// 标志仍然挂在簇上、随簇一起传进来：数据模型是完整的，将来若要改表现
-  /// （比如给"本周冲突"加角标或调整详情弹窗顺序），不必再回头动聚类逻辑。
-  Widget _buildConflictCell(_ScheduleCluster cluster) {
-    final courses = cluster.courses;
-    final names = courses.map((c) {
-      final n = (c['name'] ?? '').trim();
-      return n.isNotEmpty ? n : '(未知课程)';
-    }).toList();
-    final colorScheme = Theme.of(context).colorScheme;
+  /// 真正撞课使用警示色；分周课程只在无法容纳每个课块时合并入口。
+  Widget _buildGroupSummary(
+    List<Map<String, String>> courses, {
+    required bool conflict,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final label = conflict ? '课程冲突' : '分周上课';
+    final ink = conflict
+        ? scheme.onErrorContainer
+        : scheme.onSecondaryContainer;
     return Material(
-      color: Colors.transparent,
+      color: conflict ? scheme.errorContainer : scheme.secondaryContainer,
+      borderRadius: _cellBlockRadius(),
       child: InkWell(
-        borderRadius: _cellBlockRadius(radius: 9),
-        onTap: () => _showConflictDialog(courses),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(7, 7, 6, 7),
-          decoration: BoxDecoration(
-            // 冲突块：只靠整块 error 底色表达"这里冲突了"（可点击查看详情）。
-            // 与课程块保持同一套画法：**一个元素只有一个视觉信号**，不再描边
-            // —— 描边会和格内其它块、以及整格高亮的方框叠在一起"多重发亮"。
-            // 底色用 errorContainer 略微加强，补偿去掉红条后损失的醒目度。
-            color: colorScheme.errorContainer.withAlpha(110),
-            // 圆角与课程块统一为 8（此前这里是 9，两种块圆角不一致显得毛糙）；
-            // 格子底色选"铺满"时一起变方，见 [_cellBlockRadius]。
-            borderRadius: _cellBlockRadius(),
-          ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.start,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final n in names)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    '· $n',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: colorScheme.onSurface,
+        borderRadius: _cellBlockRadius(),
+        onTap: () => _showConflictDialog(courses, conflict: conflict),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final lineHeight =
+                  MediaQuery.textScalerOf(context).scale(12) * 1.3;
+              final visible = box.hasBoundedHeight
+                  ? ((box.maxHeight / lineHeight).floor() - 1).clamp(
+                      0,
+                      courses.length,
+                    )
+                  : courses.length;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        '${courses.length} 门${conflict ? '冲突' : '分周'}',
+                        semanticsLabel: '$label，点击查看全部课程',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: ink,
+                        ),
+                      ),
                     ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-            ],
+                  for (final course in courses.take(visible))
+                    Text(
+                      course['name'] ?? '未知课程',
+                      style: TextStyle(fontSize: 11, height: 1.2, color: ink),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -547,7 +402,10 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
   }
 
   /// 冲突弹窗：逐条列出每门课的完整安排，由用户自行判断去上哪门。
-  void _showConflictDialog(List<Map<String, String>> courses) {
+  void _showConflictDialog(
+    List<Map<String, String>> courses, {
+    required bool conflict,
+  }) {
     showDialog(
       context: context,
       builder: (ctx) {
@@ -556,12 +414,15 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
           title: Row(
             children: [
               Icon(
-                Icons.warning_amber_rounded,
-                color: colorScheme.error,
+                conflict ? Icons.warning_amber_rounded : Icons.calendar_month,
+                color: conflict ? colorScheme.error : colorScheme.primary,
                 size: 20,
               ),
               const SizedBox(width: 8),
-              const Text('课程冲突', style: TextStyle(fontSize: 16)),
+              Text(
+                conflict ? '课程冲突' : '分周上课',
+                style: const TextStyle(fontSize: 16),
+              ),
             ],
           ),
           content: SizedBox(
@@ -643,19 +504,6 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
     );
   }
 
-  /// 课块内部文字的内边距：横向固定，纵向在 pure（窄屏横屏）下压到 3。
-  ///
-  /// ⚠️ 这个值与「格子底色形状」设置**无关**。作者要的是"底色铺满"，
-  /// 不是"文字贴边"——`ScheduleCellFill.filled` 只把 cell padding / 块 margin /
-  /// borderRadius 归零，文字仍然留这圈呼吸位。
-  EdgeInsets get _courseTextPadding =>
-      ScheduleCellLayout.textPaddingFor(pure: _isPureViewport);
-
-  /// 当前是否处于 pure（窄屏 + 横屏）紧凑形态。
-  bool get _isPureViewport =>
-      MediaQuery.sizeOf(context).shortestSide < 600 &&
-      MediaQuery.orientationOf(context) == Orientation.landscape;
-
   /// 单元格内边距。实现见 [ScheduleCellLayout.cellPadding]（渲染层与单测共用
   /// 同一份决策，避免测试只能复刻数字）。
   EdgeInsets _cellPadding(double? cellHeight) =>
@@ -690,8 +538,7 @@ mixin _ScheduleTableSection on _SchedulePageDataSection {
       isNarrow: isNarrow,
       highlighted: highlighted,
       settings: _s,
-      // 一屏压缩的行内预算：决定字号档位、课名行数、还要不要显示
-      // 教师/教室/错峰提示。null ⇒ 按内容自然高度。
+      // 固定行高时，课块按分配到的实际宽高排版。
       density: _rowPlan,
     );
   }
@@ -795,4 +642,3 @@ class _ScheduleTableLayout {
 
   static const empty = _ScheduleTableLayout(orderedTimes: [], cells: {});
 }
-

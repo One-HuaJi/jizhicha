@@ -1,6 +1,8 @@
 //! Verified protocol core for the HUSE Gateway/SecWorld VPN replacement.
 
 pub mod error;
+#[cfg(windows)]
+pub mod gateway_windows;
 pub mod nc;
 pub mod sac;
 pub mod tls;
@@ -19,11 +21,18 @@ pub mod tun_fd;
 
 pub use error::{HuseVpnError, Result};
 
-/// Whether verbose packet/record telemetry is enabled.
-///
-/// Telemetry prints real IPv4 source/destination addresses (including internal
-/// campus destinations) and record sizes. It is strictly opt-in so release
-/// builds never leak network topology into device logs.
+/// Only fixed messages, numeric counters and sanitized error codes belong here.
+/// Native stderr can be captured by a parent console or Android logcat.
+#[macro_export]
+macro_rules! vpn_debug {
+    ($($arg:tt)*) => {{
+        if cfg!(debug_assertions) {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
+/// Extra packet counters require an explicit opt-in even in debug builds.
 pub(crate) fn packet_trace_enabled() -> bool {
-    std::env::var_os("HUSE_VPN_PACKET_TRACE").is_some()
+    cfg!(debug_assertions) && std::env::var("HUSE_VPN_PACKET_TRACE").as_deref() == Ok("1")
 }

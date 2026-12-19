@@ -31,9 +31,8 @@ pub async fn run_target_tunnel(
     auth: &NcAuthReply,
     targets: &[Ipv4Addr],
     wintun_dll: impl AsRef<Path>,
-    gateway_route: GatewayRoute,
 ) -> Result<()> {
-    run_target_tunnel_inner(tls, auth, targets, wintun_dll, gateway_route, None).await
+    run_target_tunnel_inner(tls, auth, targets, wintun_dll, None).await
 }
 
 /// Start the target-scoped tunnel and report when both the Wintun adapter and
@@ -44,10 +43,9 @@ pub async fn run_target_tunnel_with_ready(
     auth: &NcAuthReply,
     targets: &[Ipv4Addr],
     wintun_dll: impl AsRef<Path>,
-    gateway_route: GatewayRoute,
     ready: oneshot::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    run_target_tunnel_inner(tls, auth, targets, wintun_dll, gateway_route, Some(ready)).await
+    run_target_tunnel_inner(tls, auth, targets, wintun_dll, Some(ready)).await
 }
 
 async fn run_target_tunnel_inner(
@@ -55,7 +53,6 @@ async fn run_target_tunnel_inner(
     auth: &NcAuthReply,
     targets: &[Ipv4Addr],
     wintun_dll: impl AsRef<Path>,
-    _gateway_route: GatewayRoute,
     ready: Option<oneshot::Sender<std::result::Result<(), String>>>,
 ) -> Result<()> {
     let setup: Result<_> = (|| {
@@ -138,11 +135,9 @@ async fn run_target_tunnel_inner(
                 Err(_) => continue,
             };
             packet_count += 1;
-            // Packet telemetry contains real source/destination addresses
-            // (including internal campus destinations). Keep it strictly
-            // opt-in so release builds cannot leak network topology.
+            // Even opt-in traces must not include the addresses or payload.
             if packet_trace_enabled() && (packet_count <= 24 || packet_count.is_multiple_of(100)) {
-                eprintln!(
+                crate::vpn_debug!(
                     "HUSE VPN uplink packet: count={}, ip_len={}, nc_frame_len={}, {}",
                     packet_count,
                     length,
@@ -175,166 +170,17 @@ async fn run_target_tunnel_inner(
     tokio::select! {
         result = uplink => {
             if let Err(error) = &result {
-                eprintln!("HUSE VPN uplink stopped: {error}");
+                crate::vpn_debug!("HUSE VPN uplink stopped: {error:?}");
             }
             result
         },
         result = downlink => {
             if let Err(error) = &result {
-                eprintln!("HUSE VPN downlink stopped: {error}");
+                crate::vpn_debug!("HUSE VPN downlink stopped: {error:?}");
             }
             result
         },
     }
-}
-
-/// A route to the Gateway itself on the physical interface. It prevents the
-/// NC control/data socket from being captured by another VPN or by the
-/// CampusVPN adapter being created here.
-#[derive(Debug)]
-pub struct GatewayRoute {
-    prefix: String,
-    interface_index: u32,
-    next_hop: Ipv4Addr,
-    installed: bool,
-}
-
-impl GatewayRoute {
-    pub fn install(gateway: Ipv4Addr) -> Result<Self> {
-        let (interface_index, next_hop) = physical_default_route()?;
-        let prefix = format!("{gateway}/32");
-
-        if let Some((existing_interface, existing_next_hop)) = existing_gateway_route(&prefix) {
-            if existing_interface != interface_index || existing_next_hop != next_hop {
-                return Err(HuseVpnError::Tunnel(
-                    "Gateway route already exists on a different interface".into(),
-                ));
-            }
-            return Ok(Self {
-                prefix,
-                interface_index,
-                next_hop,
-                installed: false,
-            });
-        }
-
-        let output = hidden_command("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "add",
-                "route",
-                &format!("prefix={prefix}"),
-                &format!("interface={interface_index}"),
-                &format!("nexthop={next_hop}"),
-                "metric=1",
-                "store=active",
-            ])
-            .output()
-            .map_err(|e| HuseVpnError::Tunnel(format!("failed to add Gateway route: {e}")))?;
-        if !output.status.success() {
-            let detail = if output.stderr.is_empty() {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            } else {
-                String::from_utf8_lossy(&output.stderr).trim().to_string()
-            };
-            return Err(HuseVpnError::Tunnel(format!(
-                "failed to add Gateway route: {detail}"
-            )));
-        }
-        Ok(Self {
-            prefix,
-            interface_index,
-            next_hop,
-            installed: true,
-        })
-    }
-}
-
-impl Drop for GatewayRoute {
-    fn drop(&mut self) {
-        if !self.installed {
-            return;
-        }
-        let _ = hidden_command("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "delete",
-                "route",
-                &format!("prefix={}", self.prefix),
-                &format!("interface={}", self.interface_index),
-                &format!("nexthop={}", self.next_hop),
-                "store=active",
-            ])
-            .output();
-    }
-}
-
-fn physical_default_route() -> Result<(u32, Ipv4Addr)> {
-    let script = r#"
-$route = $null
-for ($attempt = 0; $attempt -lt 5 -and $null -eq $route; $attempt++) {
-  $candidates = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-    Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' -and $_.NextHop -notlike '198.18.*' }
-
-  # Prefer a live physical adapter. FlClash (198.18.*) and other overlay
-  # adapters can also install a default route, but they must not carry the
-  # Gateway control connection that is established before the tunnel.
-  $route = $candidates |
-    ForEach-Object {
-      $adapter = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
-      if ($adapter -and $adapter.Status -eq 'Up' -and $adapter.HardwareInterface -eq $true) {
-        $_
-      }
-    } |
-    Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
-
-  # Some Windows builds do not expose HardwareInterface for every physical
-  # NIC. If that property is unavailable, retain the safe next-hop filter as
-  # a fallback instead of failing the whole connection.
-  if ($null -eq $route) {
-    $route = $candidates | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
-  }
-  if ($null -eq $route -and $attempt -lt 4) {
-    Start-Sleep -Milliseconds 200
-  }
-}
-if ($route) { '{0}|{1}' -f $route.InterfaceIndex,$route.NextHop }
-"#;
-    let output = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .map_err(|e| {
-            HuseVpnError::Tunnel(format!("failed to inspect physical Gateway route: {e}"))
-        })?;
-    let value = String::from_utf8_lossy(&output.stdout);
-    let (interface, next_hop) = value.trim().split_once('|').ok_or_else(|| {
-        HuseVpnError::Tunnel("no physical IPv4 default route is available for the Gateway".into())
-    })?;
-    let interface_index = interface.trim().parse::<u32>().map_err(|_| {
-        HuseVpnError::Tunnel("physical Gateway route has an invalid interface".into())
-    })?;
-    let next_hop = next_hop.trim().parse::<Ipv4Addr>().map_err(|_| {
-        HuseVpnError::Tunnel("physical Gateway route has an invalid next hop".into())
-    })?;
-    Ok((interface_index, next_hop))
-}
-
-fn existing_gateway_route(prefix: &str) -> Option<(u32, Ipv4Addr)> {
-    let script = format!(
-        "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '{prefix}' | Select-Object -First 1 | ForEach-Object {{ '{{0}}|{{1}}' -f $_.InterfaceIndex,$_.NextHop }}"
-    );
-    let output = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    let value = String::from_utf8_lossy(&output.stdout);
-    let (interface, next_hop) = value.trim().split_once('|')?;
-    Some((
-        interface.trim().parse().ok()?,
-        next_hop.trim().parse().ok()?,
-    ))
 }
 
 fn validate_ip_packet(packet: &[u8]) -> Result<()> {
@@ -346,8 +192,7 @@ fn validate_ip_packet(packet: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Packet telemetry is opt-in: it prints real addresses, so a release build must
-/// never emit it unless someone explicitly asks for diagnostics.
+/// Only classify addresses. Never format either endpoint into the trace.
 fn packet_summary(packet: &[u8], virtual_ip: Ipv4Addr) -> String {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return format!(
@@ -365,9 +210,7 @@ fn packet_summary(packet: &[u8], virtual_ip: Ipv4Addr) -> String {
         "public"
     };
     format!(
-        "ipv4_src={}, dst={}, ipv4_src_virtual={}, dst_class={}, proto={}",
-        source,
-        destination,
+        "ipv4_src_virtual={}, dst_class={}, proto={}",
         source == virtual_ip,
         destination_class,
         packet[9]
@@ -542,6 +385,20 @@ fn route_exists(prefix: &str, interface_index: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_trace_has_categories_but_no_addresses_or_payload() {
+        let mut packet = [0u8; 32];
+        packet[0] = 0x45;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 4]);
+        packet[16..20].copy_from_slice(&[192, 0, 2, 5]);
+        packet[20..].copy_from_slice(b"demo-payload");
+        assert_eq!(
+            packet_summary(&packet, Ipv4Addr::new(192, 0, 2, 4)),
+            "ipv4_src_virtual=true, dst_class=public, proto=6"
+        );
+    }
 
     #[test]
     fn validates_ip_versions() {

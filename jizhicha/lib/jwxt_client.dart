@@ -1441,38 +1441,42 @@ String? extractTableById(String html, String id) {
   return html.substring(start, end);
 }
 
-// —— 周次解析用到的正则 ——
-// 这几个函数（[_cleanWeeks] / [parseWeekSpans] / [weekInWeeks]）处在课表渲染的
-// 热路径上：渲染一节表格会对每门课调用多次，冲突判定还会两两比较。原来每个函数
-// 内部都现写 `RegExp(...)`，等于每次调用都重新编译一遍同样的模式；提成顶层 final
-// 后只编译一次。RegExp 编译结果是无状态可复用的，共享不会串数据。
-final _weekNonDigitCommaDash = RegExp(r'[^\d,\-]');
-final _weekBracketAnnotation = RegExp(r'\[[^\]]*\]');
+// 周次和节次可能出现在同一字段，先去掉节次，避免把节次当作周数。
+final _weekBracketAnnotation = RegExp(r'[\[［【][^\]］】]*[\]］】]');
+final _weekSeparators = RegExp(r'[,，、;；]');
+final _weekDashes = RegExp(r'[–—－~～至]');
+final _weekLabels = RegExp(r'[\s第周单双()（）]');
+final _weekRange = RegExp(r'^(\d{1,2})(?:-(\d{1,2}))?$');
 
-/// 从课表的周次字段（如 "1-10(周)" / "11-12(周)[01-02节]" / "1-4,9-12(周)" / "5(周)"）
-/// 解析出**所有**区间段（支持逗号分隔的多段），忽略 [01-02节] 这类节次标记。
-/// 形如 "1-4,9-12(周)" 会返回 [{1..4},{9..12}]；无法识别则返回空列表。
-/// 所有需要判断"某课程在第几周有课"的地方（筛选 / 高亮 / 冲突判定）都必须用它，
-/// 避免只看首段导致"第11周仍显示1-10周课程""漏报多段冲突"等口径不一致的 bug。
+String _cleanWeeks(String weeks) =>
+    weeks.replaceAll(_weekBracketAnnotation, '').trim();
+
+/// 普通区间保持原样。单双周拆成单周，筛选、冲突判断和日历导出共用这一口径。
 List<Map<String, int>> parseWeekSpans(String weeks) {
-  final clean = _cleanWeeks(weeks).replaceAll(_weekNonDigitCommaDash, '');
   final result = <Map<String, int>>[];
-  for (final part in clean.split(',')) {
-    final t = part.trim();
-    if (t.isEmpty) continue;
-    if (t.contains('-')) {
-      final nums = t
-          .split('-')
-          .map((e) => int.tryParse(e.trim()) ?? 0)
-          .toList();
-      if (nums.length == 2) result.add({'start': nums[0], 'end': nums[1]});
+  for (final part in _cleanWeeks(weeks).split(_weekSeparators)) {
+    final numbers = part.replaceAll(_weekLabels, '').replaceAll(_weekDashes, '-');
+    final match = _weekRange.firstMatch(numbers);
+    if (match == null) continue;
+    final start = int.parse(match[1]!);
+    final end = int.parse(match[2] ?? match[1]!);
+    if (start < 1 || end < start) continue;
+    final odd = part.contains('单');
+    final even = part.contains('双');
+    if (odd == even) {
+      result.add({'start': start, 'end': end});
     } else {
-      final n = int.tryParse(t);
-      if (n != null) result.add({'start': n, 'end': n});
+      for (var w = start.isOdd == odd ? start : start + 1; w <= end; w += 2) {
+        result.add({'start': w, 'end': w});
+      }
     }
   }
   return result;
 }
+
+bool weekInWeeks(String weeks, int week) => parseWeekSpans(weeks).any(
+  (span) => span['start']! <= week && week <= span['end']!,
+);
 
 /// 判断两个周次区间列表是否相交（用于冲突判定）。
 bool weekSpansOverlap(List<Map<String, int>> a, List<Map<String, int>> b) {
@@ -1484,48 +1488,17 @@ bool weekSpansOverlap(List<Map<String, int>> a, List<Map<String, int>> b) {
   return false;
 }
 
-/// 解析课表HTML
-///
-/// 强智科技系统里，**每一门课会出现在两个 div 中**：
-///   - `kbcontent1`（名称卡）：含 课程名 + 教室 + 周次
-///   - `kbcontent` （详情卡）：含 课程名 + 教师 + 周次[带节次]
-/// 两个卡是一一对应的。若把它们都当独立课程处理，会产生重复，且
-/// 教师 / 教室被拆到两条记录里。正确做法：先从详情卡建
-/// `(课程名|周次)->教师` 映射，再只从名称卡生成课程并补上教师。
+/// 按星期和节次逐格合并名称卡与详情卡，避免同名同周课程跨格串教师、教室。
 List<Map<String, String>> parseScheduleHtml(String html) {
   final doc = parse(html);
-  // 兼容不同页面结构：优先 #timetable，其次常见 id，最后兜底取首个表格
+  // 兼容不同页面结构：优先 #timetable，其次常见 id，最后尝试通用表格样式。
   var table = doc.querySelector('#timetable');
-  table ??= doc.querySelector('table#kbgrid');
+  table ??= doc.querySelector('table#kbgrid, table#kbtable');
   table ??= doc.querySelector('table.table');
 
   final List<Map<String, String>> courses = [];
   if (table == null) return courses;
 
-  // —— Pass 1：从 kbcontent（详情卡，含教师）建立 (课程名|周次) -> 教师 映射 ——
-  // 强智系统里教师/教室/周次都在「详情卡」kbcontent 中，且该卡默认 display:none（隐藏，
-  // 仅用于弹窗/悬停）。因此这里【不能】跳过 display:none 的 div，否则教师永远为空。
-  // 注意：真实 HTML 的 title 属性用单引号（title='教师'），正则需兼容单/双引号。
-  final teacherMap = <String, String>{};
-  for (final div in table.querySelectorAll('div')) {
-    final cls = div.attributes['class'] ?? '';
-    if (!cls.contains('kbcontent') || cls.contains('kbcontent1')) {
-      continue; // 只看详情卡（含隐藏的）
-    }
-    for (final raw in _splitCourseBlocks(div.innerHtml)) {
-      // 去掉分隔线后可能残留的首个 <br>，否则课程名会解析为空
-      final block = raw.replaceFirst(RegExp(r'^<br\s*/?>'), '');
-      final name = _extractCourseName(block);
-      if (name.isEmpty) continue;
-      final weeks = _extractWeeks(block);
-      final clean = _cleanWeeks(weeks);
-      if (clean.isEmpty) continue;
-      final t = _extractTeacher(block); // 同名同周次取最后非空教师
-      if (t.isNotEmpty) teacherMap['$name|$clean'] = t;
-    }
-  }
-
-  // —— Pass 2：从 kbcontent1（名称卡）生成课程，并补上教师 ——
   final rows = table.querySelectorAll('tr');
   const dayNames = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
@@ -1550,127 +1523,104 @@ List<Map<String, String>> parseScheduleHtml(String html) {
 
     var day = 1;
     for (final cell in dayCells) {
-      final divs = cell.querySelectorAll('div');
-
-      for (final div in divs) {
+      final summaries = <_ScheduleCard>[];
+      final details = <_ScheduleCard>[];
+      for (final div in cell.querySelectorAll('div')) {
         final cls = div.attributes['class'] ?? '';
-        if (!cls.contains('kbcontent')) continue; // 只处理课表卡
-
-        final style = div.attributes['style'] ?? '';
-        final hidden =
-            style.contains('display:none') || style.contains('display: none');
-        final isNameCard = cls.contains('kbcontent1');
-
-        // 隐藏的详情卡（display:none）只用于 Pass1 建教师映射，这里跳过，避免重复生成课程。
-        if (!isNameCard && hidden) continue;
-
-        final rawHtml = div.innerHtml.trim();
-        if (rawHtml.isEmpty || rawHtml == '&nbsp;') continue;
-
-        for (var block in _splitCourseBlocks(rawHtml)) {
-          block = block.replaceFirst(RegExp(r'^<br\s*/?>'), '');
-
-          // 课程名位于第一个 <br>/<font> 之前，兼容 <span> 包裹。
+        if (!cls.contains('kbcontent')) continue;
+        final cards = cls.contains('kbcontent1') ? summaries : details;
+        for (final raw in div.innerHtml.split(_courseBlockSplitRegex)) {
+          final block = raw.trim().replaceFirst(_leadingBreaks, '');
           final baseName = _extractCourseName(block);
-          if (baseName.isEmpty || baseName == '&nbsp;') continue;
-
-          // 追加分组/类型后缀，如 "(分组03)"、"(足球)"
-          var courseName = baseName;
-          final groupMatch = RegExp(
-            r'<br>\s*(\([^)]+\))(?:\s*<br>|$)',
-          ).firstMatch(block);
-          if (groupMatch != null &&
-              !block.substring(0, groupMatch.end).contains('title=')) {
-            courseName += ' ${groupMatch.group(1)}';
-          }
-
-          final room = _extractRoom(block);
-          final weeks = _extractWeeks(block);
-          final clean = _cleanWeeks(weeks);
-          // 名称卡教师优先取 Pass1 详情卡映射，取不到再尝试直接从名称卡读；
-          // 可见详情卡直接读取教师。
-          final teacher = isNameCard
-              ? (teacherMap['$baseName|$clean'] ?? _extractTeacher(block))
-              : _extractTeacher(block);
-
-          courses.add({
+          if (baseName.isEmpty) continue;
+          final group = _courseGroup.firstMatch(block);
+          final name = group != null &&
+                  !block.substring(0, group.end).contains('title=')
+              ? '$baseName ${group[1]}'
+              : baseName;
+          final fields = <String, String>{
             'day': dayNames[day],
             'time': timeSlot,
-            'name': courseName,
-            'teacher': teacher,
-            'room': room,
-            'weeks': weeks,
-          });
+            'name': name,
+            'teacher': '',
+            'room': '',
+            'weeks': '',
+          };
+          // 使用 DOM 文本兼容 font/span、换行、嵌套标签和 HTML 实体。
+          for (final node in parse(block).querySelectorAll('[title]')) {
+            final title = node.attributes['title']!.trim();
+            final key = switch (title) {
+              '教师' || '授课教师' => 'teacher',
+              '教室' || '上课地点' || '地点' => 'room',
+              '周次(节次)' || '周次（节次）' || '周次' => 'weeks',
+              _ => null,
+            };
+            if (key != null && fields[key]!.isEmpty) {
+              fields[key] = node.text.trim();
+            }
+          }
+          cards.add((baseName: baseName, fields: fields));
         }
       }
+      courses.addAll(_mergeScheduleCards(summaries, details));
       day++;
     }
   }
   return courses;
 }
 
-/// 按课程分隔线（连续 5 个以上短横）切分同一单元格内的多门课程。
-/// 强智系统用 `----------------------` 之类分隔，故用正则而非固定字符串。
+typedef _ScheduleCard = ({String baseName, Map<String, String> fields});
+
 final _courseBlockSplitRegex = RegExp(r'-{5,}');
-final _teacherFontRegex = RegExp(
-  r"<font[^>]*title=[\x27\x22]教师[\x27\x22][^>]*>(.*?)</font>",
-  caseSensitive: false,
-);
-final _roomFontRegex = RegExp(
-  r"<font[^>]*title=[\x27\x22]教室[\x27\x22][^>]*>(.*?)</font>",
-  caseSensitive: false,
-);
-final _weeksFontRegex = RegExp(
-  r"<font[^>]*title=[\x27\x22]周次\(节次\)[\x27\x22][^>]*>(.*?)</font>",
-  caseSensitive: false,
-);
+final _leadingBreaks = RegExp(r'^(?:<br\s*/?>\s*)+');
+final _courseGroup = RegExp(r'<br>\s*(\([^)]+\))(?:\s*<br>|$)');
 
-List<String> _splitCourseBlocks(String html) => html
-    .split(_courseBlockSplitRegex)
-    .map((b) => b.trim())
-    .where((b) => b.isNotEmpty)
-    .toList();
-
-String _extractTeacher(String block) {
-  // 真实 HTML 用单引号：title='教师'；这里兼容单/双引号。
-  // 真实 HTML 用单引号 title='教师'；用十六进制转义 \x27(单引号) \x22(双引号) 兼容两种引号，
-  // 避免把引号直接写进原始字符串导致 Dart 字符串提前结束。
-  final m = _teacherFontRegex.firstMatch(block);
-  return m?.group(1)?.trim() ?? '';
-}
-
-String _extractRoom(String block) {
-  final m = _roomFontRegex.firstMatch(block);
-  return m?.group(1)?.trim() ?? '';
-}
-
-String _extractWeeks(String block) {
-  final m = _weeksFontRegex.firstMatch(block);
-  return m?.group(1)?.trim() ?? '';
-}
-
-/// 去掉周次里的节次标注，如 "1-10(周)[01-02节]" -> "1-10(周)"，便于做匹配键。
-String _cleanWeeks(String weeks) =>
-    weeks.replaceAll(_weekBracketAnnotation, '').trim();
-
-/// 判断某周是否落在课程周次区间内（支持逗号分隔的多段，如 "1-4,6-12(周)"）。
-bool weekInWeeks(String weeks, int week) {
-  final clean = _cleanWeeks(weeks).replaceAll(_weekNonDigitCommaDash, '');
-  for (final part in clean.split(',')) {
-    final t = part.trim();
-    if (t.isEmpty) continue;
-    if (t.contains('-')) {
-      final nums = t
-          .split('-')
-          .map((e) => int.tryParse(e.trim()) ?? 0)
-          .toList();
-      if (nums.length == 2 && week >= nums[0] && week <= nums[1]) return true;
-    } else {
-      final n = int.tryParse(t);
-      if (n != null && n == week) return true;
+/// 每张详情卡只使用一次。先配对有共同字段的卡，再按顺序补缺失字段。
+/// 仅有详情卡的旧课表也要保留，不能因为 display:none 丢掉整门课。
+Iterable<Map<String, String>> _mergeScheduleCards(
+  List<_ScheduleCard> summaries,
+  List<_ScheduleCard> details,
+) {
+  final pending = summaries.toList();
+  // 同名同周的多组课程优先匹配共同字段最多的一对，避免残缺卡抢走完整卡的教室。
+  for (var minimumMatches = 3; minimumMatches >= 0; minimumMatches--) {
+    if (pending.isEmpty || details.isEmpty) break;
+    for (final summary in pending.toList()) {
+      final fields = summary.fields;
+      final index = details.indexWhere((detail) {
+        if (summary.baseName != detail.baseName) return false;
+        final other = detail.fields;
+        if (fields['name'] != summary.baseName &&
+            other['name'] != detail.baseName &&
+            fields['name'] != other['name']) {
+          return false;
+        }
+        var matches = 0;
+        for (final key in ['weeks', 'room', 'teacher']) {
+          final left = key == 'weeks' ? _weekKey(fields[key]!) : fields[key]!;
+          final right = key == 'weeks' ? _weekKey(other[key]!) : other[key]!;
+          if (left.isEmpty || right.isEmpty) continue;
+          if (left != right) return false;
+          matches++;
+        }
+        return matches >= minimumMatches;
+      });
+      if (index < 0) continue;
+      final other = details.removeAt(index).fields;
+      for (final key in ['weeks', 'room', 'teacher']) {
+        if (fields[key]!.isEmpty) fields[key] = other[key]!;
+      }
+      pending.remove(summary);
     }
   }
-  return false;
+  return [...summaries, ...details].map((card) => card.fields);
+}
+
+String _weekKey(String weeks) {
+  return _cleanWeeks(weeks)
+      .replaceAll(_weekDashes, '-')
+      .replaceAll(_weekSeparators, ',')
+      .replaceAll(RegExp(r'[\s第周()（）]'), '');
 }
 
 /// 从单个课程块中提取课程名：取第一个 `<br>`/`<font>` 之前的文本，

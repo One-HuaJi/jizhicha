@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jizhicha/app_settings.dart';
+import 'package:jizhicha/campus_map_controller.dart';
+import 'package:jizhicha/campus_map_page.dart';
+import 'package:jizhicha/demo_mode.dart';
 import 'package:jizhicha/schedule/schedule_course_block.dart';
 import 'package:jizhicha/schedule/schedule_course_detail.dart';
 import 'package:jizhicha/schedule_time.dart';
@@ -68,6 +72,17 @@ void main() {
       expect(detail.peakNote, contains('晚下课组'));
     });
 
+    test('错峰开启时第一大节采用统一早课时刻，不显示分组提示', () {
+      final detail = ScheduleCourseDetailDialog.timeDetail(
+        course: {...course(), 'time': '第一大节 (01,02小节)'},
+        peakShiftEnabled: true,
+        mode: ScheduleTimeMode.springAutumnWinter,
+      );
+      expect(detail.lessonLines, contains('01小节：08:10'));
+      expect(detail.lessonLines, contains('02小节：09:05'));
+      expect(detail.peakNote, isNull);
+    });
+
     test('错峰关闭：回到季节作息，且没有错峰说明', () {
       final detail = ScheduleCourseDetailDialog.timeDetail(
         course: course(),
@@ -102,6 +117,107 @@ void main() {
       expect(detail.lessonLines, contains('03小节：10:10'));
       expect(detail.peakNote, isNull);
     });
+  });
+
+  group('课程地点进入离线校园地图', () {
+    test('空地点、未排教室及线上课不创建地图目标', () {
+      for (final room in [
+        '',
+        '  ',
+        '--',
+        '无',
+        '未填写',
+        '待定',
+        '地点待定',
+        '未排教室',
+        '暂未安排',
+        '未安排教室',
+        '另行通知',
+        '网络课程',
+        '线上授课',
+        '网课',
+        'https://example.org',
+      ]) {
+        expect(CampusMapTarget.fromCourseRoom(room), isNull, reason: room);
+      }
+      for (final room in ['行政楼906、明德楼908', '田径场', '301']) {
+        final target = CampusMapTarget.fromCourseRoom(room)!;
+        expect(Uri.splitQueryString(target.fragment), {'course': room});
+      }
+    });
+
+    testWidgets('独立演示不跳转地图，无地点时保留占位文字', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => DemoMode(child: child!),
+          home: ScheduleCourseDetailDialog(
+            course: course(),
+            settings: AppSettings(),
+          ),
+        ),
+      );
+      expect(find.byTooltip('在校园地图查看上课地点'), findsNothing);
+      await pumpBlock(tester, peak: false, room: '');
+      await tester.tap(find.text('示例课程'));
+      await tester.pumpAndSettle();
+      expect(find.text('未填写'), findsOneWidget);
+      expect(find.byTooltip('在校园地图查看上课地点'), findsNothing);
+    });
+
+    testWidgets(
+      '点地点后向 Android 地图只发送教室和楼名，返回后保留原详情',
+      (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        String? fragment;
+        MethodChannel? view;
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+          call,
+        ) async {
+          if (call.method == 'create') {
+            final args = call.arguments as Map;
+            expect(args['viewType'], campusMapViewType);
+            final bytes = args['params'] as Uint8List;
+            fragment =
+                const StandardMessageCodec().decodeMessage(
+                      ByteData.sublistView(bytes),
+                    )
+                    as String;
+            view = MethodChannel('$campusMapViewType/${args['id']}');
+            messenger.setMockMethodCallHandler(view!, (call) async {
+              if (call.method == 'back') return false;
+              return null;
+            });
+          }
+          return null;
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(
+            SystemChannels.platform_views,
+            null,
+          );
+          if (view != null) messenger.setMockMethodCallHandler(view!, null);
+        });
+        const room = '明德楼 A903（会议室）';
+        await pumpBlock(tester, peak: false, room: room);
+        await tester.tap(find.text('示例课程'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('在校园地图查看上课地点'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(CampusMapPage), findsOneWidget);
+        expect(Uri.splitQueryString(fragment!), {
+          'course': room,
+          'building': '明德楼',
+        });
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.text('课程详情'), findsOneWidget);
+        expect(find.byType(CampusMapPage), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   });
 
   group('点课块弹详情', () {

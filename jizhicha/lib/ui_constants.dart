@@ -26,6 +26,5 @@ abstract final class AppDimens {
   static const double toolsButtonMinHeight = 32;
 
   // ---- 学期进度条 ----
-  static const int progressBarWeeks = 15;
   static const double progressBarHeight = 5;
 }

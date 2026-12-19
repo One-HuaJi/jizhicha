@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+
 #include "resource.h"
 
 namespace {
@@ -131,13 +133,31 @@ bool Win32Window::Create(const std::wstring& title,
   const POINT target_point = {static_cast<LONG>(origin.x),
                               static_cast<LONG>(origin.y)};
   HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
+  const UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  const double scale_factor = dpi == 0 ? 1.0 : dpi / 96.0;
+  int width = Scale(static_cast<int>(size.width), scale_factor);
+  int height = Scale(static_cast<int>(size.height), scale_factor);
+  int x = origin.x;
+  int y = origin.y;
+
+  // rcWork excludes the taskbar and is already in physical screen pixels.
+  // Limit only the initial bounds. Resizing and maximizing remain unrestricted.
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (GetMonitorInfo(monitor, &info)) {
+    const RECT& work = info.rcWork;
+    const int work_width = work.right - work.left;
+    const int work_height = work.bottom - work.top;
+    if (work_width > 0 && work_height > 0) {
+      width = std::min(width, work_width * 90 / 100);
+      height = std::min(height, work_height * 92 / 100);
+      x = work.left + (work_width - width) / 2;
+      y = work.top + (work_height - height) / 2;
+    }
+  }
 
   HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+      window_class, title.c_str(), WS_OVERLAPPEDWINDOW, x, y, width, height,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {

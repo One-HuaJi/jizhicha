@@ -10,6 +10,9 @@
 import 'package:flutter/material.dart';
 
 import '../app_settings.dart';
+import '../campus_map_controller.dart';
+import '../campus_map_page.dart';
+import '../demo_mode.dart';
 import '../schedule_time.dart';
 
 /// 上课时间的排版结果。
@@ -47,6 +50,10 @@ class ScheduleCourseDetailDialog extends StatelessWidget {
     required Map<String, String> course,
     required AppSettings settings,
   }) {
+    if (!DemoMode.of(context) &&
+        CampusMapTarget.fromCourseRoom(course['room'] ?? '') != null) {
+      CampusMapController.prepare();
+    }
     // 弹窗自己做过渡（作者 2026-11-02：动画再做的丰富一点，过渡好一点）：
     // 默认的 showDialog 只有整屏淡入，弹窗本身几乎不动。这里改成
     // 淡入 + 从 0.92 弹到 1.0，用 easeOutBack 给一点回弹，220ms。
@@ -81,9 +88,7 @@ class ScheduleCourseDetailDialog extends StatelessWidget {
 
   /// 计算"上课时间"整段文案（纯函数，单测直接调）。
   ///
-  /// 错峰口径（§9.19.2）：开着错峰开关且本课落在第 3、4 小节时，详情里显示的
-  /// 必须是**这门课实际所属分组**的时刻——按楼栋分组，识别不出楼栋落到基准组
-  /// （B 组，早下课）。否则详情和格子里的时刻会互相打架。
+  /// 与课表、日历共用同一份作息，只有第 3、4 小节按楼栋区分组别。
   static CourseTimeDetail timeDetail({
     required Map<String, String> course,
     required bool peakShiftEnabled,
@@ -102,26 +107,27 @@ class ScheduleCourseDetailDialog extends StatelessWidget {
       );
     }
     final group = SchedulePeakShift.groupForRoom(room);
-    final shifted = peakShiftEnabled && numbers.any(SchedulePeakShift.affectsLesson);
     final lines = <String>[];
-    // 是否**真的**偏离了季节作息：B 组在夏季作息下和季节表完全一致
-    // （第 3 小节都是 10:10），这时再给一句"错峰上课…"就是纯噪音 ——
-    // 只在时刻确实不同的时候才说明。
     var reallyShifted = false;
     for (final n in numbers) {
-      final String? base = ScheduleTimeTable.lessonTime(n, mode);
-      final String? t = (shifted && SchedulePeakShift.affectsLesson(n))
-          ? SchedulePeakShift.timeFor(n, group) ?? base
-          : base;
-      if (t != null && base != null && t != base) reallyShifted = true;
+      final t = ScheduleTimeTable.lessonTime(
+        n,
+        mode,
+        peakShift: peakShiftEnabled,
+        peakShiftGroup: group,
+      );
+      if (peakShiftEnabled &&
+          SchedulePeakShift.affectsLesson(n) &&
+          t != ScheduleTimeTable.lessonTime(n, mode)) {
+        reallyShifted = true;
+      }
       lines.add('${n.toString().padLeft(2, '0')}小节：${t ?? ''}');
     }
     return CourseTimeDetail(
       headline: headline.isEmpty ? '未填写' : headline,
       lessonLines: lines.join('\n'),
       peakNote: reallyShifted
-          ? '错峰上课：本课按「${group.label}」的时刻上下课'
-                '（第 3、4 小节错峰，其余小节按季节作息）'
+          ? '错峰上课：第 3、4 小节按「${group.label}」的时刻上下课'
           : null,
     );
   }
@@ -132,6 +138,9 @@ class ScheduleCourseDetailDialog extends StatelessWidget {
     final name = (course['name'] ?? '').trim();
     final teacher = (course['teacher'] ?? '').trim();
     final room = (course['room'] ?? '').trim();
+    final target = DemoMode.of(context)
+        ? null
+        : CampusMapTarget.fromCourseRoom(room);
     final weeks = (course['weeks'] ?? '').trim();
     final detail = timeDetail(
       course: course,
@@ -183,6 +192,7 @@ class ScheduleCourseDetailDialog extends StatelessWidget {
                   icon: Icons.place_outlined,
                   label: '地点',
                   value: room.isEmpty ? '未填写' : room,
+                  mapTarget: target,
                 ),
                 _DetailRow(
                   icon: Icons.schedule,
@@ -217,11 +227,13 @@ class _DetailRow extends StatelessWidget {
     required this.label,
     required this.value,
     this.extra,
+    this.mapTarget,
   });
 
   final IconData icon;
   final String label;
   final String value;
+  final CampusMapTarget? mapTarget;
 
   /// 补充说明（目前只有错峰说明用），显示在值下面。
   final String? extra;
@@ -229,10 +241,13 @@ class _DetailRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final target = mapTarget;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: target == null
+            ? CrossAxisAlignment.start
+            : CrossAxisAlignment.center,
         children: [
           Icon(icon, size: 15, color: scheme.onSurfaceVariant),
           const SizedBox(width: 6),
@@ -248,7 +263,38 @@ class _DetailRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(value, style: const TextStyle(fontSize: 12.5)),
+                if (target == null)
+                  Text(value, style: const TextStyle(fontSize: 12.5))
+                else
+                  Tooltip(
+                    message: '在校园地图查看上课地点',
+                    child: TextButton(
+                      style: TextButton.styleFrom(
+                        alignment: Alignment.centerLeft,
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => CampusMapPage(target: target),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              value,
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(Icons.map_outlined, size: 15),
+                        ],
+                      ),
+                    ),
+                  ),
                 if (extra != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 2),

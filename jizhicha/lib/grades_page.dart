@@ -10,14 +10,40 @@ import 'campus_sync_helpers.dart';
 import 'common.dart';
 import 'education_auto_login.dart';
 import 'offline_sync.dart';
+import 'preview_data.dart';
 import 'schedule_cache_store.dart';
 import 'sync_cooldown.dart';
 
-// ==================== 成绩页 ====================
+typedef GradeSnapshot = ({
+  CachedUserData? profile,
+  List<Map<String, String>> grades,
+  AppSettings settings,
+});
+
+Future<GradeSnapshot> _readGradeSnapshot(String studentId) async {
+  final profile = await UserDataCacheStore.loadProfile(studentId, strict: true);
+  final grades = await UserDataCacheStore.loadGrades(
+    studentId,
+    strict: true,
+    expectFile: profile?.hasGrades == true,
+  );
+  return (profile: profile, grades: grades, settings: await AppSettings.load());
+}
+
 class GradesPage extends StatefulWidget {
   final String studentId;
 
-  const GradesPage({required this.studentId, super.key});
+  final bool preview;
+  final Future<GradeSnapshot> Function(String) loadSnapshot;
+  final Future<OfflineSyncResult?> Function(GradeSyncScope, String?)? refresh;
+
+  const GradesPage({
+    required this.studentId,
+    this.preview = false,
+    this.loadSnapshot = _readGradeSnapshot,
+    this.refresh,
+    super.key,
+  });
 
   @override
   State<GradesPage> createState() => _GradesPageState();
@@ -32,16 +58,16 @@ class _GradesPageState extends State<GradesPage>
   static const _allGradeTermsValue = '__all_grade_terms__';
   List<Map<String, String>> _grades = [];
   bool _loading = false;
+  bool _retryLocal = false;
   String? _error;
   AppSettings? _settings;
-  DateTime? _cachedAt;
+  CachedUserData? _gradeProfile;
+  DateTime? get _cachedAt => _gradeProfile?.gradeTimeFor(
+    _settings?.gradeTermFilterEnabled == true ? _selectedGradeTerm : null,
+  );
   bool _hasSavedSnapshot = false;
   String? _selectedGradeUpdateTerm;
   String? _selectedGradeTerm;
-  /// 自动认证教务系统是否正在进行。`_loading` 要等认证成功之后才置位，所以
-  /// 自动认证这段时间必须另有一个标记来挡连点，否则两次并发登录会连着打
-  /// 学校网关（风控风险）。见 education_auto_login.dart。
-  bool _educationAutoLoginBusy = false;
   // 折叠状态：默认两个分组都展开；点击分组标题可切换
   bool _showDone = true;
   bool _showRetry = true;
@@ -49,44 +75,51 @@ class _GradesPageState extends State<GradesPage>
   @override
   void initState() {
     super.initState();
-    appSettingsRevision.addListener(_reloadDisplaySettings);
-    campusEnvironment.addListener(_refreshCampusEnvironment);
+    if (!widget.preview) {
+      appSettingsRevision.addListener(_reloadDisplaySettings);
+      campusEnvironment.addListener(_refreshCampusEnvironment);
+    }
     // 冷却倒计时不再由整页监听：只有「更新按钮 + 冷却指示器」那一小块重建，
     // 见 SyncCooldownIndicator 与下面包住按钮的 ListenableBuilder。
-    _loadLocal();
+    if (widget.preview) {
+      _grades = PreviewData.grades;
+      _hasSavedSnapshot = true;
+      _settings = AppSettings();
+    } else {
+      _loadLocal();
+    }
   }
 
   @override
   void dispose() {
-    appSettingsRevision.removeListener(_reloadDisplaySettings);
-    campusEnvironment.removeListener(_refreshCampusEnvironment);
+    if (!widget.preview) {
+      appSettingsRevision.removeListener(_reloadDisplaySettings);
+      campusEnvironment.removeListener(_refreshCampusEnvironment);
+    }
     super.dispose();
   }
 
   void _refreshCampusEnvironment() {
     if (mounted) setState(() {});
     if (mounted && campusEnvironment.consumeDropDetected()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('校园网已断开，请重新连接')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('校园网已断开，请重新连接')));
     }
   }
 
   Future<void> _openAcceleratorSetup() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => VpnSetupPage(mode: AppMode.education),
-      ),
+      MaterialPageRoute(builder: (_) => VpnSetupPage(mode: AppMode.education)),
     );
     if (mounted) await campusEnvironment.detect();
   }
-
 
   /// 手动刷新成绩默认只请求最新学期；可切换为指定学期或全部已知学期。
   /// 校园内网和当前教务会话都有效时直接请求，不重复打开认证页；会话失效时
   /// 先试一次静默的自动认证（需求 3），只有确实做不到才跳手动认证页。
   Future<void> _openGradeUpdate() async {
-    if (_loading) return;
+    if (widget.preview || _loading) return;
     if (dataSyncCooldown.isCooling(SyncResource.grade)) {
       showSyncCooldownMessage(SyncResource.grade);
       return;
@@ -95,69 +128,64 @@ class _GradesPageState extends State<GradesPage>
     final fetchAll = selected == _allGradeTermsValue;
     final term = fetchAll || selected == null ? null : selected;
     final scope = fetchAll ? GradeSyncScope.all : GradeSyncScope.latest;
-    final scopeNotice = fetchAll
-        ? '本次只更新全部已知学期成绩，不会重新抓取课表'
-        : term == null
-        ? '本次只更新最新学期成绩，不会重新抓取课表'
-        : '本次只更新 $term 成绩，不会重新抓取课表';
-
-    // 需求 3：先复用教务会话；会话没了就先试静默自动认证，成功则用户完全
-    // 无感地继续同步。自动认证要花几秒，而这段时间 `_loading` 还没置位，
-    // 必须先自己挡一次连点（否则会并发登录，学校网关有风控）。
-    if (_educationAutoLoginBusy) return;
-    _educationAutoLoginBusy = true;
-    var sessionReady = false;
-    String? autoLoginNotice;
+    // 从认证开始就锁定本次更新范围，已展示的成绩仍可筛选和查看。
+    setState(() {
+      _loading = true;
+      _error = null;
+      _retryLocal = false;
+    });
     try {
-      sessionReady = await canReuseEducationSession();
-      if (!sessionReady) {
-        final result = await tryAutoEducationLogin(studentId: widget.studentId);
-        switch (result) {
-          case AutoLoginSuccess():
-            sessionReady = true;
-          case AutoLoginFailure(:final message):
-            autoLoginNotice = message;
-        }
-      }
-    } finally {
-      _educationAutoLoginBusy = false;
-    }
-
-    if (sessionReady) {
-      // 自动认证比原来多花几秒，用户可能已经离开这一页；离开后不能 setState。
+      final result = await (widget.refresh ?? _syncGrades)(scope, term);
       if (!mounted) return;
-      setState(() {
-        _loading = true;
-        _error = null;
-      });
-      try {
-        final result = await syncOfflineUserData(
-          studentId: widget.studentId,
-          syncSchedules: false,
-          gradeSyncScope: scope,
-          gradeTerm: term,
-          syncGrades: true,
-        );
-        await _loadLocal();
-        if (mounted) {
-          final description = result.gradesFetchedAll
-              ? '已更新全部学期成绩（${result.gradeCount} 条）'
-              : term == null
-              ? '已更新最新学期成绩（${result.gradeCount} 条）'
-              : '已更新 $term 成绩（${result.gradeCount} 条）';
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text(description)));
-        }
-      } catch (error) {
-        if (mounted) setState(() => _error = '$error');
-      } finally {
-        if (mounted) setState(() => _loading = false);
+      if (result != null && !result.gradesUpdated) {
+        setState(() => _error = result.gradeMessage);
+        return;
       }
-      return;
+      final loaded = await _loadLocal();
+      if (mounted && loaded && result != null) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(result.gradeMessage)));
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '成绩更新失败，请检查网络和教务登录状态');
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
+  }
+
+  Future<OfflineSyncResult?> _syncGrades(
+    GradeSyncScope scope,
+    String? term,
+  ) async {
+    var sessionReady = await canReuseEducationSession();
+    if (!mounted) return null;
+    String? autoLoginNotice;
+    if (!sessionReady) {
+      final result = await tryAutoEducationLogin(studentId: widget.studentId);
+      if (!mounted) return null;
+      switch (result) {
+        case AutoLoginSuccess():
+          sessionReady = true;
+        case AutoLoginFailure(:final message):
+          autoLoginNotice = message;
+      }
+    }
+    if (sessionReady) {
+      return syncOfflineUserData(
+        studentId: widget.studentId,
+        syncSchedules: false,
+        gradeSyncScope: scope,
+        gradeTerm: term,
+        syncGrades: true,
+      );
     }
 
-    if (!mounted) return;
+    final scopeNotice = scope == GradeSyncScope.all
+        ? '更新全部已知学期的成绩'
+        : term == null
+        ? '更新最新学期的成绩'
+        : '更新 $term 的成绩';
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => VpnSetupPage(
@@ -172,11 +200,14 @@ class _GradesPageState extends State<GradesPage>
         ),
       ),
     );
-    if (mounted) await _loadLocal();
+    return null;
   }
 
   Future<void> _handleCampusAcceleratorAction() =>
-      handleCampusAcceleratorAction(context, openVpnSetup: _openAcceleratorSetup);
+      handleCampusAcceleratorAction(
+        context,
+        openVpnSetup: _openAcceleratorSetup,
+      );
 
   void _reloadDisplaySettings() {
     AppSettings.load().then((settings) {
@@ -203,20 +234,24 @@ class _GradesPageState extends State<GradesPage>
     return terms;
   }
 
-  Future<void> _loadLocal() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<bool> _loadLocal() async {
+    if (widget.preview || !mounted) return false;
+    if (!_loading) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
-      final profile = await UserDataCacheStore.loadProfile(widget.studentId);
-      final data = await UserDataCacheStore.loadGrades(widget.studentId);
-      final s = await AppSettings.load();
+      final snapshot = await widget.loadSnapshot(widget.studentId);
+      final profile = snapshot.profile;
+      final data = snapshot.grades;
+      final s = snapshot.settings;
       if (mounted) {
         setState(() {
           _grades = data;
           _settings = s;
-          _cachedAt = profile?.savedAt;
+          _gradeProfile = profile;
           _hasSavedSnapshot = profile?.hasGrades == true;
           final terms = data
               .map((grade) => (grade['term'] ?? '').trim())
@@ -228,63 +263,82 @@ class _GradesPageState extends State<GradesPage>
             _selectedGradeTerm = null;
           }
           _loading = false;
+          _retryLocal = false;
         });
       }
-    } catch (e) {
+      return true;
+    } catch (_) {
       if (mounted) {
         setState(() {
-          _error = e.toString();
+          _error = '未能读取已保存的成绩';
+          _retryLocal = true;
           _loading = false;
         });
       }
+      return false;
     }
   }
 
   PreferredSizeWidget _buildAppBar() {
+    if (widget.preview) {
+      return AppBar(title: const Text('示例成绩'));
+    }
     // ⚠️ 展示层"已连接"判据：online（最强）**或**仅 acceleratorUp（隧道已建立、
     // 校园网还在确认）。它与 `_handleCampusAcceleratorAction` 里的门禁**用的是
     // 同一套**判据（那边是 `online != true && acceleratorUp != true` 才去认证页），
     // 所以不会出现「按钮写着登出、点下去却跳认证页」。
     final connected =
         campusEnvironment.online == true || campusEnvironment.acceleratorUp;
+    // 预留图标、间隔和标题宽度，字号放大时也切成图标操作。
+    final compact =
+        MediaQuery.sizeOf(context).width <
+        160 + 16 * MediaQuery.textScalerOf(context).scale(15);
+    final busy = campusEnvironment.checking || campusEnvironment.reconnecting;
+    final actionLabel = campusEnvironment.reconnecting
+        ? '重连中'
+        : campusEnvironment.checking
+        ? '正在检测校园网'
+        : connected
+        ? '登出校园加速器'
+        : '连接校园网';
+    final actionIcon = busy
+        ? const SizedBox.square(
+            dimension: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : Icon(connected ? Icons.logout : Icons.vpn_lock, size: 20);
+    final onNetwork = busy ? null : _handleCampusAcceleratorAction;
+    void switchAccount() =>
+        switchToSavedAccount(context, currentStudentId: widget.studentId);
     return AppBar(
       title: const Text('本地成绩'),
       actions: [
-        TextButton.icon(
-          onPressed: () => switchToSavedAccount(
-            context,
-            currentStudentId: widget.studentId,
+        if (compact) ...[
+          IconButton(
+            tooltip: '切换用户',
+            onPressed: switchAccount,
+            icon: const Icon(Icons.switch_account),
           ),
-          icon: const Icon(Icons.switch_account, size: 18),
-          label: const Text('切换用户'),
-        ),
-        if (!campusEnvironment.checking)
+          IconButton(
+            tooltip: actionLabel,
+            onPressed: onNetwork,
+            icon: actionIcon,
+          ),
+        ] else ...[
           TextButton.icon(
-            onPressed: campusEnvironment.actionLoading ||
-                    campusEnvironment.reconnecting
-                ? null
-                : _handleCampusAcceleratorAction,
-            icon: campusEnvironment.actionLoading ||
-                    campusEnvironment.reconnecting
-                ? const SizedBox.square(
-                    dimension: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Icon(connected ? Icons.logout : Icons.vpn_lock, size: 18),
-            label: Text(
-              campusEnvironment.reconnecting
-                  ? '重连中'
-                  : campusEnvironment.actionLoading
-                  ? '正在登出…'
-                  : connected
-                  ? '登出校园加速器'
-                  : '连接校园网',
-            ),
+            onPressed: switchAccount,
+            icon: const Icon(Icons.switch_account, size: 18),
+            label: const Text('切换用户'),
           ),
+          TextButton.icon(
+            onPressed: onNetwork,
+            icon: actionIcon,
+            label: Text(actionLabel),
+          ),
+        ],
       ],
     );
   }
-
 
   Widget _buildGradeUpdateControls() {
     final terms = _availableGradeUpdateTerms();
@@ -307,6 +361,7 @@ class _GradesPageState extends State<GradesPage>
                   key: ValueKey(
                     'grade-update-$selectedValue-${terms.join('|')}',
                   ),
+                  isExpanded: true,
                   initialValue: selectedValue,
                   decoration: const InputDecoration(
                     labelText: '更新学期',
@@ -349,8 +404,13 @@ class _GradesPageState extends State<GradesPage>
                       _loading || dataSyncCooldown.isCooling(SyncResource.grade)
                       ? null
                       : _openGradeUpdate,
-                  icon: const Icon(Icons.cloud_download, size: 18),
-                  label: const Text('更新成绩'),
+                  icon: _loading
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.cloud_download, size: 18),
+                  label: Text(_loading ? '更新中' : '更新成绩'),
                 ),
               ),
             ],
@@ -360,6 +420,38 @@ class _GradesPageState extends State<GradesPage>
             alignment: Alignment.centerLeft,
             child: SyncCooldownIndicator(resource: SyncResource.grade),
           ),
+          if (_error case final message?)
+            Semantics(
+              liveRegion: true,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ),
+                  ListenableBuilder(
+                    listenable: dataSyncCooldown,
+                    builder: (context, _) => TextButton(
+                      onPressed:
+                          _loading ||
+                              (!_retryLocal &&
+                                  dataSyncCooldown.isCooling(
+                                    SyncResource.grade,
+                                  ))
+                          ? null
+                          : _retryLocal
+                          ? _loadLocal
+                          : _openGradeUpdate,
+                      child: Text(_retryLocal ? '重新读取' : '重试'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );
@@ -535,28 +627,17 @@ class _GradesPageState extends State<GradesPage>
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    if (_loading) {
+    if (_loading && _settings == null && _grades.isEmpty) {
       return Scaffold(
         appBar: _buildAppBar(),
         body: const Center(child: CircularProgressIndicator()),
       );
     }
-    if (_error != null) {
-      return Scaffold(
-        appBar: _buildAppBar(),
-        body: Center(
-          child: Text(
-            // 不显示 $_error 原始异常：可能是英文堆栈或文件路径。
-            '本地成绩读取失败，请重新同步成绩',
-            style: TextStyle(color: colorScheme.onSurfaceVariant),
-          ),
-        ),
-      );
-    }
     if (!_hasSavedSnapshot || _grades.isEmpty) {
       return Scaffold(
         appBar: _buildAppBar(),
-        body: Column(
+        body: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 12),
           children: [
             if (_hasSavedSnapshot && _cachedAt != null)
               Padding(
@@ -574,14 +655,18 @@ class _GradesPageState extends State<GradesPage>
                 ),
               ),
             _buildGradeUpdateControls(),
-            Expanded(
-              child: Center(
+            if (_error == null)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 32,
+                ),
                 child: Text(
                   _hasSavedSnapshot ? '本地成绩为空' : '暂无本地成绩，请连接校园网并认证后保存',
                   style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  textAlign: TextAlign.center,
                 ),
               ),
-            ),
           ],
         ),
       );
@@ -601,18 +686,20 @@ class _GradesPageState extends State<GradesPage>
       body: ListView(
         padding: const EdgeInsets.symmetric(vertical: 8),
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Text(
-              '正在显示账号 ${widget.studentId} 的本地成绩'
-              '${_cachedAt == null ? '' : ' · ${formatCachedAt(_cachedAt!)}'}',
-              style: TextStyle(
-                fontSize: 12,
-                color: colorScheme.onSurfaceVariant,
+          if (!widget.preview) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text(
+                '账号 ${widget.studentId}'
+                '${_cachedAt == null ? '' : ' · ${formatCachedAt(_cachedAt!)}'}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
-          ),
-          _buildGradeUpdateControls(),
+            _buildGradeUpdateControls(),
+          ],
           _buildGradeTermSelector(settings),
           _buildGradeStatsCard(),
           if (settings.gradeCategoryEnabled) ...[
@@ -743,10 +830,7 @@ class _GradesPageState extends State<GradesPage>
       children: [
         Text(
           label,
-          style: TextStyle(
-            fontSize: 12,
-            color: colorScheme.onSurfaceVariant,
-          ),
+          style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
         ),
         const SizedBox(height: 2),
         Text(
@@ -861,6 +945,7 @@ class _GradesPageState extends State<GradesPage>
     String value, {
     BuildContext? feedbackContext,
   }) async {
+    if (widget.preview) return;
     await Clipboard.setData(ClipboardData(text: value));
     if (!mounted) return;
     ScaffoldMessenger.of(feedbackContext ?? context)
@@ -955,15 +1040,17 @@ class _GradesPageState extends State<GradesPage>
                               ),
                             ),
                           ),
-                          trailing: IconButton(
-                            tooltip: '复制${entries[index].key}',
-                            icon: const Icon(Icons.copy, size: 19),
-                            onPressed: () => _copyGradeText(
-                              entries[index].key,
-                              entries[index].value,
-                              feedbackContext: sheetContext,
-                            ),
-                          ),
+                          trailing: widget.preview
+                              ? null
+                              : IconButton(
+                                  tooltip: '复制${entries[index].key}',
+                                  icon: const Icon(Icons.copy, size: 19),
+                                  onPressed: () => _copyGradeText(
+                                    entries[index].key,
+                                    entries[index].value,
+                                    feedbackContext: sheetContext,
+                                  ),
+                                ),
                         ),
                         if (index < entries.length - 1)
                           Divider(
@@ -976,16 +1063,18 @@ class _GradesPageState extends State<GradesPage>
                     ],
                   ),
                 ),
-                const SizedBox(height: 14),
-                FilledButton.icon(
-                  onPressed: () => _copyGradeText(
-                    '全部成绩信息',
-                    _gradeCopyText(a),
-                    feedbackContext: sheetContext,
+                if (!widget.preview) ...[
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: () => _copyGradeText(
+                      '全部成绩信息',
+                      _gradeCopyText(a),
+                      feedbackContext: sheetContext,
+                    ),
+                    icon: const Icon(Icons.copy_all),
+                    label: const Text('复制全部信息'),
                   ),
-                  icon: const Icon(Icons.copy_all),
-                  label: const Text('复制全部信息'),
-                ),
+                ],
               ],
             ),
           ),

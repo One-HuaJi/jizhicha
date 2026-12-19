@@ -167,7 +167,7 @@ pub extern "C" fn huse_vpn_connect(
             replace_operation(host, || {
                 // 顺序保持 cancel → prepare → connect：旧的连接流程已在
                 // `replace_operation` 里取消并（有界地）等待收尾。
-                vpn_commands::prepare_connect(&host.state, &username);
+                vpn_commands::prepare_connect(&host.state);
                 async move {
                     let _ = vpn_commands::connect_vpn_inner(
                         username,
@@ -211,11 +211,11 @@ pub extern "C" fn huse_vpn_status_json() -> *mut c_char {
             .and_then(|value| serde_json::to_string(&value).map_err(|error| error.to_string()))
         {
             Ok(json) => json,
-            Err(error) => serde_json::json!({
+            Err(_) => serde_json::json!({
                 "connected": false,
                 "stage": "ffi_error",
                 "message": "加速器状态序列化失败",
-                "error": error,
+                "error": "Status serialization failed",
             })
             .to_string(),
         };

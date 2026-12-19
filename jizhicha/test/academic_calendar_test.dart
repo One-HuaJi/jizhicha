@@ -114,25 +114,14 @@ void main() {
       );
     });
 
-    test('每个已配置的学期都用周一作为开学日', () {
-      // 这条只在「开学日用于周次计算」时才必须成立。见下面那条说明：
-      // termStartDates 目前不参与周次计算，因此本测试只覆盖真正用于计算的输入。
-      // weekNumberFor 的契约是「第 1 周从 start 当天算起」；调用方
-      // （AppSettings.semesterStartDate）保证传进来的是周一。
-      final monday = DateTime(2026, 9, 7);
+    test('课表设置以周一作为第一周起点', () {
+      final monday = AcademicCalendar.parseSemesterStart('2026-09-07')!;
       expect(monday.weekday, DateTime.monday);
       expect(AcademicCalendar.weekNumberFor(monday, monday), 1);
     });
 
-    test('termStartDates 不保证是周一 —— 它只用于「学期是否已开始」', () {
-      // ⚠️ 真实情况：春季学期用的是 3 月 1 日，例如 2025-03-01 是周六、
-      // 2026-03-01 是周日。这**不是** bug：该表只被 `latestAvailableTerm`
-      // 用来比较「开学日期是否已过」，不参与任何周次计算。
-      //
-      // 但这也是一个陷阱：`weekNumberFor` 不会校验 start 是否为周一，
-      // 直接传非周一日期会让「第 N 周」整体错位最多 6 天。
-      // 若日后要把 termStartDates 接进周次计算，必须先统一改成周一 ——
-      // 这条测试就是把该事实记录下来，避免有人误以为它已经是周一。
+    test('termStartDates 的原始日期不保证是周一', () {
+      // 历史学期的表头需先换算到同一周的周一，见 schedule_week_test.dart。
       final springStarts = AcademicCalendar.termStartDates.entries
           .where((e) => e.key.endsWith('-2'))
           .map((e) => e.value)

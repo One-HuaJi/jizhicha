@@ -1,4 +1,5 @@
-import 'dart:io' show HandshakeException, Platform, SocketException;
+import 'dart:ffi' show Abi;
+import 'dart:io' show HandshakeException, SocketException;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -9,7 +10,7 @@ import 'app_settings.dart';
 // ==================== 更新检测 ====================
 
 /// 当前应用版本（与 pubspec.yaml 的 version 保持一致）。
-const String currentAppVersion = '1.1.1';
+const String currentAppVersion = '1.1.2';
 
 /// Releases 页面（供"检测失败时用浏览器打开"的兜底入口）。
 const String releasesPageUrl =
@@ -96,6 +97,9 @@ final class UpdateCheckOk extends UpdateCheckResult {
   final String downloadUrl;
   final String htmlUrl;
 
+  /// 仅在 GitHub 列出了与当前 ABI 匹配的文件时才有值。
+  final String? assetName;
+
   /// 用哪个端点拿到的（`api` / `redirect`），用于排障。
   final String endpoint;
 
@@ -104,9 +108,16 @@ final class UpdateCheckOk extends UpdateCheckResult {
     required this.downloadUrl,
     required this.htmlUrl,
     required this.endpoint,
+    this.assetName,
   });
 
   bool get hasUpdate => compareVersions(version, currentAppVersion) > 0;
+  bool get hasDownload => assetName != null;
+
+  String get statusText {
+    if (!hasUpdate) return '已是最新版本';
+    return hasDownload ? '有新版本 v$version' : '查看 v$version 发布页';
+  }
 }
 
 /// 检测失败。
@@ -126,36 +137,53 @@ final class UpdateCheckError extends UpdateCheckResult {
   });
 }
 
-/// 解析 `api.github.com` 的 release JSON。解析不出返回 null。
-///
-/// 抽成纯函数（`isWindows` 由外部注入而不是读 `Platform`），便于单测。
+/// 当前进程的 ABI 决定可以安装哪个包。旧版 Windows 和 ARM64 文件名没有架构全称。
+const _packageSuffixes = {
+  Abi.windowsX64: ['windows-x64.zip', 'windows.zip'],
+  Abi.androidArm64: ['arm64-v8a.apk', 'arm64.apk'],
+  Abi.androidX64: ['x86_64.apk'],
+};
+
+/// 解析 GitHub Release。缺包时保留发布页，避免下载其他架构的包或校验文件。
 UpdateCheckOk? parseLatestReleaseJson(
   Object? data, {
-  required bool isWindows,
+  required Abi abi,
   String endpoint = 'api',
 }) {
-  if (data is! Map) return null;
-  final tag = (data['tag_name'] as String?) ?? '';
+  if (data is! Map || data['tag_name'] is! String) return null;
+  final tag = data['tag_name'] as String;
   final version = versionFromTag(tag);
   if (version.isEmpty) return null;
 
-  // 按平台找对应下载资产：Windows 取 zip，Android 取 arm64 APK。
-  String? downloadUrl;
-  final assets = (data['assets'] as List?) ?? const [];
-  for (final a in assets) {
-    if (a is! Map) continue;
-    final name = (a['name'] as String?) ?? '';
-    final url = (a['browser_download_url'] as String?) ?? '';
-    final match = isWindows ? name.contains('Windows') : name.contains('arm64');
-    if (match && url.isNotEmpty) {
-      downloadUrl = url;
-      break;
+  final page = data['html_url'];
+  final htmlUrl = page is String && page.trim().isNotEmpty
+      ? page
+      : releasesPageUrl;
+  final assets = data['assets'];
+  if (assets is List) {
+    for (final suffix in _packageSuffixes[abi] ?? const <String>[]) {
+      for (final asset in assets.whereType<Map>()) {
+        final name = asset['name'];
+        final url = asset['browser_download_url'];
+        if (name is! String || url is! String || url.trim().isEmpty) continue;
+        final lower = name.toLowerCase();
+        if (lower == 'jizhicha-v$version-$suffix' ||
+            lower == 'jizhicha-$version-$suffix') {
+          return UpdateCheckOk(
+            version: version,
+            downloadUrl: url,
+            assetName: name,
+            htmlUrl: htmlUrl,
+            endpoint: endpoint,
+          );
+        }
+      }
     }
   }
   return UpdateCheckOk(
     version: version,
-    downloadUrl: downloadUrl ?? (data['html_url'] as String?) ?? '',
-    htmlUrl: (data['html_url'] as String?) ?? releasesPageUrl,
+    downloadUrl: htmlUrl,
+    htmlUrl: htmlUrl,
     endpoint: endpoint,
   );
 }
@@ -177,9 +205,14 @@ UpdateCheckFailure classifyFailure(Object error) {
         return UpdateCheckFailure.unknown;
       case DioExceptionType.connectionError:
       case DioExceptionType.unknown:
-        return classifyFailure(error.error ?? error);
+        final inner = error.error;
+        if (inner != null) return classifyFailure(inner);
+        return error.type == DioExceptionType.connectionError
+            ? UpdateCheckFailure.connection
+            : UpdateCheckFailure.unknown;
     }
   }
+  if (error is FormatException) return UpdateCheckFailure.parse;
   if (error is HandshakeException) return UpdateCheckFailure.tls;
   if (error is SocketException) {
     final msg = error.message.toLowerCase();
@@ -214,7 +247,7 @@ Future<Dio> _buildDio() async {
 }
 
 /// 尝试单个端点一次。成功返回 [UpdateCheckOk]，失败抛异常由上层归类。
-Future<UpdateCheckOk> _tryApiEndpoint(Dio dio, {required bool isWindows}) async {
+Future<UpdateCheckOk> _tryApiEndpoint(Dio dio) async {
   final resp = await dio.get<dynamic>(
     _apiEndpoint,
     options: Options(
@@ -224,11 +257,7 @@ Future<UpdateCheckOk> _tryApiEndpoint(Dio dio, {required bool isWindows}) async 
       },
     ),
   );
-  final ok = parseLatestReleaseJson(
-    resp.data,
-    isWindows: isWindows,
-    endpoint: 'api',
-  );
+  final ok = parseLatestReleaseJson(resp.data, abi: Abi.current());
   if (ok == null) {
     throw const FormatException('api.github.com 返回内容无法解析');
   }
@@ -238,11 +267,8 @@ Future<UpdateCheckOk> _tryApiEndpoint(Dio dio, {required bool isWindows}) async 
 /// 备用端点：不跟随重定向，只从 `Location` 头里取 tag 名。
 ///
 /// 拿不到下载直链（这个端点不给 assets 列表），所以 [UpdateCheckOk.downloadUrl]
-/// 退回 Releases 页面地址 —— 用户点"更新"会打开网页，仍然可用。
-Future<UpdateCheckOk> _tryRedirectEndpoint(
-  Dio dio, {
-  required bool isWindows,
-}) async {
+/// 退回 Releases 页面地址，用户手动检查时仍可查看发布页。
+Future<UpdateCheckOk> _tryRedirectEndpoint(Dio dio) async {
   final resp = await dio.get<dynamic>(
     _redirectEndpoint,
     options: Options(
@@ -271,17 +297,13 @@ Future<UpdateCheckOk> _tryRedirectEndpoint(
 /// 这样即使其中一台被代理/VPN 拦掉，另一台还有机会。
 Future<UpdateCheckResult> checkForUpdate({int attempts = 2}) async {
   final dio = await _buildDio();
-  final isWindows = Platform.isWindows;
 
   Object? lastError;
   var lastEndpoint = 'api';
 
   final tries = <({String name, Future<UpdateCheckOk> Function() run})>[
-    (name: 'api', run: () => _tryApiEndpoint(dio, isWindows: isWindows)),
-    (
-      name: 'redirect',
-      run: () => _tryRedirectEndpoint(dio, isWindows: isWindows),
-    ),
+    (name: 'api', run: () => _tryApiEndpoint(dio)),
+    (name: 'redirect', run: () => _tryRedirectEndpoint(dio)),
   ];
 
   for (final t in tries) {
@@ -305,22 +327,6 @@ Future<UpdateCheckResult> checkForUpdate({int attempts = 2}) async {
     detail: _detailOf(lastError ?? 'unknown'),
     endpoint: lastEndpoint,
   );
-}
-
-/// 兼容旧调用点的薄封装：成功返回 `{version, downloadUrl, htmlUrl}`，失败 null。
-///
-/// 新代码请直接用 [checkForUpdate]（能拿到失败原因）；这个包装只为不打断
-/// 既有调用方（`lib/app_bootstrap_page.dart` 的自动检查）。
-Future<Map<String, String>?> fetchLatestRelease() async {
-  final result = await checkForUpdate();
-  if (result is UpdateCheckOk) {
-    return {
-      'version': result.version,
-      'downloadUrl': result.downloadUrl,
-      'htmlUrl': result.htmlUrl,
-    };
-  }
-  return null;
 }
 
 /// 把失败原因说成人话，并给出下一步建议。
@@ -361,7 +367,12 @@ Future<bool> showUpdateCheckFailureDialog(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(describeUpdateCheckFailure(error.reason, campusAcceleratorOn: campusAcceleratorOn)),
+          Text(
+            describeUpdateCheckFailure(
+              error.reason,
+              campusAcceleratorOn: campusAcceleratorOn,
+            ),
+          ),
           const SizedBox(height: 12),
           Text(
             '技术信息：${error.reason.name}（端点 ${error.endpoint}）',
@@ -391,31 +402,40 @@ Future<bool> showUpdateCheckFailureDialog(
   return true;
 }
 
-/// 弹出"检测到新版本"对话框；勾选"永不弹出"则写入设置，点"更新"打开下载链接。
+/// 有匹配安装包时显示文件名，否则明确提示只能查看发布页。
 Future<void> showUpdateDialog(
   BuildContext context,
-  String version,
-  String downloadUrl,
+  UpdateCheckOk result,
 ) async {
   var neverAgain = false;
   final doUpdate = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setInner) => AlertDialog(
-        title: const Text('检测到新版本'),
+        title: Text('发现新版本 v${result.version}'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('发现新版本 v$version，是否更新？'),
-            const SizedBox(height: 4),
-            CheckboxListTile(
-              value: neverAgain,
-              onChanged: (v) => setInner(() => neverAgain = v ?? false),
-              title: const Text('永不弹出'),
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-            ),
+            if (result.hasDownload) ...[
+              Text(result.assetName!),
+              if (result.assetName!.toLowerCase().endsWith('.zip'))
+                const Text('请完整解压后运行 jizhicha.exe。'),
+              const SizedBox(height: 4),
+              CheckboxListTile(
+                value: neverAgain,
+                onChanged: (v) => setInner(() => neverAgain = v ?? false),
+                title: const Text('不再自动提醒'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+            ] else
+              Text(
+                result.endpoint == 'redirect'
+                    ? '暂时无法获取安装包列表，请到 GitHub 发布页查看。'
+                    : '该版本没有适合当前设备的安装包，可前往 GitHub 查看发布说明。',
+              ),
           ],
         ),
         actions: [
@@ -425,7 +445,7 @@ Future<void> showUpdateDialog(
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('更新'),
+            child: Text(result.hasDownload ? '下载更新' : '查看发布页'),
           ),
         ],
       ),
@@ -437,8 +457,8 @@ Future<void> showUpdateDialog(
     settings.updateCheckDisabled = true;
     await settings.save();
   }
-  if (doUpdate == true && downloadUrl.isNotEmpty) {
-    final uri = Uri.tryParse(downloadUrl);
+  if (doUpdate == true) {
+    final uri = Uri.tryParse(result.downloadUrl);
     if (uri != null) {
       launchUrl(uri, mode: LaunchMode.externalApplication);
     }

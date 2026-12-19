@@ -9,17 +9,23 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 concurrency:
   group: android-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # 便宜的先跑：版本号三处一致性。任何一处忘了改，下面的重活就没必要做。
   guard-version-metadata:
     runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.metadata.outputs.version_name }}
+      version_code: ${{ steps.metadata.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
       - name: pubspec 版本与 update_check.dart 必须一致
+        id: metadata
         run: |
           set -euo pipefail
           pubspec_version=$(sed -n 's/^version:[[:space:]]*\([^+]*\)+\([0-9][0-9]*\).*/\1 \2/p' jizhicha/pubspec.yaml)
@@ -30,19 +36,41 @@ jobs:
           version_name=${pubspec_version% *}
           version_code=${pubspec_version#* }
           echo "pubspec: versionName=$version_name versionCode=$version_code"
-          grep -q "currentAppVersion = '$version_name'" jizhicha/lib/update_check.dart || {
+          if [[ "${GITHUB_REF_TYPE:-}" == tag && "$GITHUB_REF_NAME" != "v$version_name" ]]; then
+            echo "::error file=jizhicha/pubspec.yaml::标签 $GITHUB_REF_NAME 与源码版本 v$version_name 不一致"
+            exit 1
+          fi
+          # v1.0.9 的 x86_64 分包曾用 14900，高于后来仅发 arm64 的 13001。
+          if (( version_code <= 14900 )); then
+            echo "::error file=jizhicha/pubspec.yaml::versionCode 必须高于旧 x86_64 包的 14900，才能覆盖安装"
+            exit 1
+          fi
+          grep -Fq "currentAppVersion = '$version_name'" jizhicha/lib/update_check.dart || {
             echo "::error file=jizhicha/lib/update_check.dart::currentAppVersion 与 pubspec 的 $version_name 不一致，更新检查会误报"
             exit 1
           }
           {
             echo "version_name=$version_name"
             echo "version_code=$version_code"
-          } >> "$GITHUB_ENV"
+          } >> "$GITHUB_OUTPUT"
 
   build-and-verify:
     needs: guard-version-metadata
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            platform: android-arm64
+            rust_target: aarch64-linux-android
+          - abi: x86_64
+            platform: android-x64
+            rust_target: x86_64-linux-android
+    env:
+      version_name: ${{ needs.guard-version-metadata.outputs.version_name }}
+      version_code: ${{ needs.guard-version-metadata.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +90,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.98.1'
-          targets: aarch64-linux-android
+          targets: ${{ matrix.rust_target }}
 
       # 不用 android-actions/setup-android@v3：它在 ubuntu-26.04 镜像上判定
       # 「preinstalled sdkmanager 版本不符」，转而去装早已下线的 `tools` 包，
@@ -82,17 +110,6 @@ jobs:
           "$SM" --install "platforms;android-37.0" "build-tools;36.0.0" "ndk;28.2.13676358"
           # yes 在 sdkmanager 退出时收到 SIGPIPE；pipefail 下不能只凭管道状态判失败。
           yes | "$SM" --licenses > /dev/null || test "${PIPESTATUS[1]}" -eq 0
-
-      # GITHUB_ENV 是按 job 隔离的，上一个 job 导出的版本号在这里读不到，重算一次。
-      - name: 读出本次构建的版本号
-        run: |
-          set -euo pipefail
-          read -r version_name version_code <<< "$(sed -n 's/^version:[[:space:]]*\([^+]*\)+\([0-9][0-9]*\).*/\1 \2/p' jizhicha/pubspec.yaml)"
-          {
-            echo "version_name=$version_name"
-            echo "version_code=$version_code"
-          } >> "$GITHUB_ENV"
-          echo "构建版本：$version_name ($version_code)"
 
       - name: 预取依赖（锁文件为准）
         working-directory: jizhicha
@@ -120,9 +137,11 @@ jobs:
             | openssl x509 -outform der | openssl dgst -sha256 -r | cut -d' ' -f1 | tr 'a-f' 'A-F')"
           echo "CI_CERT_SHA256=$cert_sha256" >> "$GITHUB_ENV"
 
-      - name: 构建 release APK（仅 arm64-v8a）
+      - name: 构建 release APK（${{ matrix.abi }}）
         working-directory: jizhicha
-        run: flutter build apk --release --target-platform android-arm64
+        env:
+          ORG_GRADLE_PROJECT_jizhichaGithubApk: 'true'
+        run: flutter build apk --release --target-platform ${{ matrix.platform }}
 
       - name: 校验 APK 元数据与签名
         run: |
@@ -131,12 +150,13 @@ jobs:
             -Apk "jizhicha/build/app/outputs/flutter-apk/app-release.apk" \
             -ExpectedVersionName "$version_name" \
             -ExpectedVersionCode "$version_code" \
+            -ExpectedAbi "${{ matrix.abi }}" \
+            -RequireCompressedNativeLibs \
             -ExpectedCertSha256 "$CI_CERT_SHA256"
 
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: ci-release-apk
+          name: ci-release-apk-${{ matrix.abi }}
           path: jizhicha/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7

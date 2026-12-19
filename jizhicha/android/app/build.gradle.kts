@@ -56,8 +56,16 @@ val rustRemapFlags = listOf(
     "--remap-path-prefix=${System.getProperty("user.home")}=user-home",
 ).joinToString("\u001f")
 
+val wechatAppId = providers.gradleProperty("JIZHICHA_WECHAT_APP_ID")
+    .orElse(providers.environmentVariable("JIZHICHA_WECHAT_APP_ID"))
+    .getOrElse("").trim()
+require(wechatAppId.isEmpty() || wechatAppId.matches(Regex("wx[0-9a-fA-F]{16}"))) {
+    "JIZHICHA_WECHAT_APP_ID 应为微信开放平台的移动应用 AppID"
+}
+
 android {
     namespace = "com.one.huaji"
+    buildFeatures { buildConfig = true }
     // 编译目标显式升到 37（Android 17）：只影响编译期能看到哪些 API 与弃用告警，
     // 不改变运行时行为。Flutter 3.44.8 默认仍是 36，所以这里不跟默认走。
     compileSdk = 37
@@ -69,6 +77,7 @@ android {
 
     defaultConfig {
         applicationId = "com.one.huaji"
+        buildConfigField("String", "WECHAT_APP_ID", "\"$wechatAppId\"")
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         // Android 8.0 (API 26) is the minimum supported platform. This is
@@ -137,6 +146,27 @@ android {
     }
 }
 
+// 单独构建两次，避免 --split-per-abi 对 versionCode 的历史偏移。
+// Flutter 未指定目标时传入全部平台，保持默认只发 arm64 的行为。
+val requestedPlatforms = providers.gradleProperty("target-platform").orNull?.split(",")?.toSet().orEmpty()
+val releaseAbi = when (requestedPlatforms) {
+    setOf("android-x64") -> "x86_64"
+    emptySet<String>(), setOf("android-arm64"), setOf("android-arm", "android-arm64", "android-x64") -> "arm64-v8a"
+    else -> null
+}
+
+// --target-platform 只约束 Flutter 自己的原生库。用 AGP 的变体打包规则同时过滤
+// Rust 的 jniLibs 与 ONNX 等 AAR，切换 ABI 时 Gradle 也能正确重算任务输入。
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    val abi = releaseAbi ?: return@onVariants
+    // GitHub 分发优先减小下载量；本地构建仍由系统直接从 APK 加载原生库。
+    if (providers.gradleProperty("jizhichaGithubApk").orNull.toBoolean()) {
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+    }
+    val excludedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64") - abi
+    variant.packaging.jniLibs.excludes.addAll(excludedAbis.map { "**/$it/*.so" })
+}
+
 // 只有真的要产出 release 包时才要求签名凭据。
 // 这样 `flutter analyze`、`testDebugUnitTest`、`assembleDebug` 在没有密钥的
 // 干净 checkout / CI 上也能正常工作。
@@ -148,6 +178,9 @@ gradle.taskGraph.whenReady {
                     task.name.startsWith("bundleRelease") ||
                     task.name.startsWith("packageRelease")
                 )
+    }
+    if (packagingRelease && (releaseAbi == null || providers.gradleProperty("split-per-abi").orNull.toBoolean())) {
+        throw GradleException("请分别用 --target-platform android-arm64 或 android-x64 构建单架构发布包。")
     }
     if (packagingRelease && !hasReleaseKeystore && !debugSigningAllowed) {
         throw GradleException(
@@ -165,6 +198,8 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.tencent.mm.opensdk:wechat-sdk-android:6.8.44")
+    implementation("androidx.webkit:webkit:1.15.0")
     // JVM 单测只覆盖纯函数（提醒时刻/跨周换算/格式解析），不依赖设备或 Android 框架。
     testImplementation("junit:junit:4.13.2")
     // Android 的 android.jar 里 org.json 是「抛异常的空壳」，单测里必须换成
@@ -178,11 +213,12 @@ flutter {
 
 // 每次 Android 构建都先核对 Rust 源码并同步对应 ABI 的原生库，避免把旧 .so
 // 误装进新 APK。Cargo 自己负责增量编译，因此源文件未变化时开销很小。
-val rustAndroidBuildTasks = listOf(
-    Triple("Arm64", "aarch64-linux-android", "arm64-v8a"),
-    Triple("ArmV7", "armv7-linux-androideabi", "armeabi-v7a"),
-    Triple("X64", "x86_64-linux-android", "x86_64"),
-).map { (taskSuffix, rustTarget, androidAbi) ->
+val selectedRustTargets = mapOf(
+    "android-arm64" to Triple("Arm64", "aarch64-linux-android", "arm64-v8a"),
+    "android-arm" to Triple("ArmV7", "armv7-linux-androideabi", "armeabi-v7a"),
+    "android-x64" to Triple("X64", "x86_64-linux-android", "x86_64"),
+).filterKeys { requestedPlatforms.isEmpty() || it in requestedPlatforms }
+val rustAndroidBuildTasks = selectedRustTargets.values.map { (taskSuffix, rustTarget, androidAbi) ->
     tasks.register<Exec>("buildRustAndroid$taskSuffix") {
         group = "build"
         description = "Build and sync huse-vpn-mobile-ffi for $androidAbi"
@@ -261,63 +297,5 @@ val rustAndroidBuildTasks = listOf(
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) {
         dependsOn(rustAndroidBuildTasks)
-    }
-}
-
-// ==================== 只打包真机 arm64 ====================
-//
-// 用户要求：只发 arm64 真机包，不发布模拟器版本。
-//
-// ⚠️ 为什么需要这段：`flutter build apk --target-platform android-arm64`
-// **不够** —— 它只限制 Flutter 自己的 libflutter/libapp，而：
-//   - Rust 产物 `jniLibs/*/libhuse_vpn_mobile_ffi.so` 有三套 ABI；
-//   - ONNX Runtime 的预编译 AAR 自带 arm64-v8a / armeabi-v7a / x86 / x86_64；
-// 两者都会在 merge 阶段被无条件并进 APK。实测三套 ABI 全在（84MB）。
-//
-// 也试过另外两种写法，都不行：
-//   - `defaultConfig.ndk.abiFilters`：AGP 9 下不参与 merge 过滤；
-//   - `splits.abi`：与 Flutter Gradle 插件已设的 abiFilters 直接冲突
-//     （EvalIssueException: Conflicting configuration）。
-//   - `androidComponents.onVariants { it.ndk.abiFilters }`：AGP 9 新 DSL 里
-//     没有 `ndk` 属性（Unresolved reference）。
-//
-// 因此改为在 merge 之后、打包之前**删除非 arm64 的 so 目录**。
-// 这样与 AGP 版本无关，且不触碰 Flutter/插件的既有配置。
-//
-// ⚠️ 注意：必须挂到 `merge*NativeLibs`（而不是 JniLibFolders），
-// 因为 ONNX 的 so 是在 NativeLibs 阶段才从 AAR 解出来的。
-val keepAbis = setOf("arm64-v8a")
-
-fun stripNonArm64NativeLibs(dir: File) {
-    val jniRoot = File(dir, "out/lib")
-    if (!jniRoot.isDirectory) return
-    jniRoot.listFiles()?.forEach { abiDir ->
-        if (abiDir.isDirectory && abiDir.name !in keepAbis) {
-            abiDir.deleteRecursively()
-        }
-    }
-}
-
-// 只保留 arm64：在 merge 之后、打包之前删掉其它 ABI 的 so。
-//
-// 实际目录形如：
-//   build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib/<abi>/
-// 这里直接从任务自己的输出目录推导，避免手写路径出错。
-tasks.configureEach {
-    if (name.startsWith("merge") && name.endsWith("NativeLibs")) {
-        doLast {
-            val taskDir = layout.buildDirectory
-                .dir("intermediates/merged_native_libs/release/$name")
-                .get().asFile
-            val jniRoot = File(taskDir, "out/lib")
-            logger.lifecycle("[abi-filter] $name -> ${jniRoot.absolutePath} exists=${jniRoot.isDirectory}")
-            if (!jniRoot.isDirectory) return@doLast
-            jniRoot.listFiles()?.forEach { abiDir ->
-                if (abiDir.isDirectory && abiDir.name !in keepAbis) {
-                    logger.lifecycle("[abi-filter] removing ${abiDir.name}")
-                    abiDir.deleteRecursively()
-                }
-            }
-        }
     }
 }

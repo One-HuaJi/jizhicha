@@ -84,7 +84,7 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
     );
   }
 
-  Widget _buildScheduleAccountStatus(BuildContext context) {
+  Widget _buildScheduleAccountStatus(BuildContext context, Widget toggle) {
     final colorScheme = Theme.of(context).colorScheme;
     final online = campusEnvironment.online == true;
     // 展示层三态（与 statusShort 的四分支文案对齐）：
@@ -99,7 +99,7 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
         ? colorScheme.primary
         : colorScheme.onSurfaceVariant;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: colorScheme.surfaceContainerLow,
@@ -107,7 +107,7 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
           border: Border.all(color: colorScheme.outlineVariant.withAlpha(150)),
         ),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+          padding: const EdgeInsets.fromLTRB(14, 5, 8, 5),
           child: Row(
             children: [
               Expanded(
@@ -224,6 +224,7 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
                   ),
                 ),
               ),
+              toggle,
             ],
           ),
         ),
@@ -231,7 +232,7 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
     );
   }
 
-  Widget _buildCompactScheduleStatus(BuildContext context) {
+  Widget _buildCompactScheduleStatus(BuildContext context, Widget toggle) {
     final colorScheme = Theme.of(context).colorScheme;
     final online = campusEnvironment.online == true;
     // 与 _buildScheduleAccountStatus 同一套展示层三态（见那里的注释）。
@@ -242,12 +243,12 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
         ? colorScheme.primary
         : colorScheme.onSurfaceVariant;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 8, 0),
+      padding: const EdgeInsets.fromLTRB(14, 2, 6, 0),
       child: Row(
         children: [
           Expanded(
             child: Tooltip(
-              message: '点击切换账号',
+              message: '${_scheduleAccountSummary()}\n点击切换账号',
               child: InkWell(
                 borderRadius: BorderRadius.circular(10),
                 onTap: () => switchToSavedAccount(
@@ -260,7 +261,9 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _scheduleAccountSummary(),
+                        _loadedFromCache
+                            ? '账号 ${widget.studentId}'
+                            : '账号 ${widget.studentId} · 暂无课表',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -287,18 +290,19 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
             ),
           ),
           const SizedBox(width: 4),
-          _buildCompactWeekChip(context),
           IconButton(
             tooltip: campusEnvironment.reconnecting
                 ? '重连中'
                 : connected
                 ? '登出校园加速器'
                 : '连接校园网',
-            onPressed: campusEnvironment.actionLoading ||
+            onPressed:
+                campusEnvironment.actionLoading ||
                     campusEnvironment.reconnecting
                 ? null
                 : _handleCampusAcceleratorAction,
-            icon: campusEnvironment.actionLoading ||
+            icon:
+                campusEnvironment.actionLoading ||
                     campusEnvironment.reconnecting
                 ? const SizedBox.square(
                     dimension: 18,
@@ -332,54 +336,135 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
                     color: statusColor,
                   ),
           ),
+          toggle,
         ],
       ),
     );
   }
 
-  /// 紧凑的周次选择按钮：内嵌进顶部状态栏，不额外占一整行。
-  /// 点击"第N周"弹出完整周次选择，避免顶部越堆越高。
-  /// 学期进度条：以 15 周（教学周）为结束；超过 15 周时左侧仍显示实际周次，
-  /// 进度条保持满格，避免越界报错。
-  Widget _buildWeekProgressBar(BuildContext context) {
+  /// 本学期进度始终按系统日期计算，翻看其他周时只改变课表内容。
+  Widget _buildWeekProgressBar(
+    BuildContext context, {
+    bool canPick = false,
+    Widget? trailing,
+  }) {
     final colorScheme = Theme.of(context).colorScheme;
-    final week = _s.currentWeek;
-    const total = AppDimens.progressBarWeeks;
-    final progress = (week / total).clamp(0.0, 1.0);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
-      child: Row(
-        children: [
-          Text(
-            '第 $week 周',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: colorScheme.onSurface,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(3),
-              child: LinearProgressIndicator(
-                value: progress,
-                minHeight: AppDimens.progressBarHeight,
-                backgroundColor: colorScheme.surfaceContainerHighest,
+    const total = AcademicCalendar.weeksPerAcademicYear;
+    final current = _weekSelection.currentWeek;
+    final viewing = _weekSelection.viewedWeek;
+    final showReturn = current != null && current != viewing;
+    final progress = _weekSelection.beforeSemester
+        ? 0.0
+        : _weekSelection.semesterEnded
+        ? 1.0
+        : (current ?? viewing) / total;
+    final compact =
+        trailing != null &&
+        MediaQuery.sizeOf(context).width <
+            220 + 12 * MediaQuery.textScalerOf(context).scale(12);
+    final week = LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < 170;
+        return Row(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: constraints.maxWidth * (narrow ? 0.80 : 0.75),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      canPick && showReturn ? '查看第 $viewing 周' : _weekSummary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: canPick
+                            ? colorScheme.primary
+                            : colorScheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  if (canPick)
+                    Icon(
+                      Icons.arrow_drop_down,
+                      size: 18,
+                      color: colorScheme.primary,
+                    ),
+                ],
               ),
             ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            '共 $total 周',
-            style: TextStyle(
-              fontSize: 11,
-              color: colorScheme.onSurfaceVariant,
+            const SizedBox(width: 6),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(3),
+                child: LinearProgressIndicator(
+                  value: progress,
+                  minHeight: AppDimens.progressBarHeight,
+                  backgroundColor: colorScheme.surfaceContainerHighest,
+                ),
+              ),
             ),
+          ],
+        );
+      },
+    );
+    return Padding(
+      padding: canPick
+          ? const EdgeInsets.only(left: 14, right: 6)
+          : const EdgeInsets.fromLTRB(14, 2, 14, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: canPick
+                ? Tooltip(
+                    message: '切换查看周次',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: _settings == null ? null : _openWeekPicker,
+                      child: SizedBox(height: 44, child: week),
+                    ),
+                  )
+                : week,
           ),
+          const SizedBox(width: 6),
+          if (showReturn)
+            TextButton(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                minimumSize: const Size(0, 36),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: () => _selectWeek(_weekSelection.currentWeek),
+              child: const Text('回到本周'),
+            )
+          else if (!compact)
+            Text(
+              '共 $total 周',
+              style: TextStyle(
+                fontSize: 11,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ?trailing,
         ],
       ),
     );
+  }
+
+  String get _weekSummary {
+    final week = _weekSelection.viewedWeek;
+    final current = _weekSelection.currentWeek;
+    if (_settings == null) return '正在读取周次…';
+    if (_weekSelection.isHistorical) return '历史课表 · 第 $week 周';
+    if (_weekSelection.beforeSemester) return '未开学 · 预览第 $week 周';
+    if (_weekSelection.semesterEnded) return '学期已结束 · 查看第 $week 周';
+    if (current == null) return '请检查开学日期 · 第 $week 周';
+    if (week != current) return '本周第 $current 周 · 查看第 $week 周';
+    return '本周第 $current 周';
   }
 
   Widget _buildCompactWeekChip(BuildContext context) {
@@ -425,54 +510,177 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
     );
   }
 
-  void _openWeekPicker() {
-    showModalBottomSheet<void>(
+  Future<void> _openWeekPicker() async {
+    if (_settings == null || ModalRoute.isCurrentOf(context) == false) return;
+    final term = _selectedTerm;
+    final week = await showModalBottomSheet<int>(
       context: context,
-      builder: (sheetContext) {
-        final colorScheme = Theme.of(sheetContext).colorScheme;
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '选择查看周次',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: colorScheme.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: List.generate(
-                    AcademicCalendar.weeksPerAcademicYear,
-                    (index) {
-                      final week = index + 1;
-                      final selected = week == _s.currentWeek;
-                      return ChoiceChip(
-                        label: Text('第$week周'),
-                        selected: selected,
-                        onSelected: (_) {
-                          Navigator.of(sheetContext).pop();
-                          if (!mounted || _settings == null) return;
-                          setState(() => _settings!.currentWeek = week);
-                          _saveSettingsAndRefresh();
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      constraints: const BoxConstraints(maxWidth: 520),
+      builder: (_) => ScheduleWeekPicker(
+        viewedWeek: _weekSelection.viewedWeek,
+        currentWeek: _weekSelection.currentWeek,
+        tableStart: _weekSelection.tableStart,
+      ),
     );
+    if (!mounted || week == null || term != _selectedTerm) return;
+    _selectWeek(week);
+  }
+}
+
+class ScheduleWeekPicker extends StatelessWidget {
+  const ScheduleWeekPicker({
+    super.key,
+    required this.viewedWeek,
+    required this.currentWeek,
+    required this.tableStart,
+  });
+
+  final int viewedWeek;
+  final int? currentWeek;
+  final DateTime? tableStart;
+
+  String? get _range {
+    final start = tableStart;
+    if (start == null) return null;
+    final monday = DateUtils.addDaysToDate(start, (viewedWeek - 1) * 7);
+    final sunday = DateUtils.addDaysToDate(monday, 6);
+    final label = currentWeek == viewedWeek ? '本周' : '第$viewedWeek周';
+    return '$label · ${monday.month}/${monday.day}–${sunday.month}/${sunday.day}';
   }
 
+  @override
+  Widget build(BuildContext context) {
+    const total = AcademicCalendar.weeksPerAcademicYear;
+    const gap = 8.0;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final labelStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
+        .copyWith(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+          fontFeatures: const [ui.FontFeature.tabularFigures()],
+        );
+    // 按双位周次的实际字宽排整张网格，选中态只改变颜色，不改变尺寸。
+    final sample = TextPainter(
+      text: TextSpan(text: '第$total周', style: labelStyle),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final minWidth = (sample.width + 10).clamp(48.0, double.infinity);
+    final height = (sample.height + 18).clamp(48.0, double.infinity);
+    sample.dispose();
+    final range = _range;
+    void choose(int week) {
+      if (ModalRoute.isCurrentOf(context) == true) Navigator.pop(context, week);
+    }
+
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final columns = ((box.maxWidth + gap) / (minWidth + gap))
+              .floor()
+              .clamp(1, 4);
+          return CustomScrollView(
+            primary: false,
+            shrinkWrap: true,
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '选择周次',
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontSize: 19,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (range != null) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              range,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (currentWeek != null && currentWeek != viewedWeek)
+                        TextButton(
+                          onPressed: () => choose(currentWeek!),
+                          child: const Text('回到本周'),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              SliverGrid.builder(
+                itemCount: total,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  crossAxisSpacing: gap,
+                  mainAxisSpacing: gap,
+                  mainAxisExtent: height,
+                ),
+                itemBuilder: (context, index) {
+                  final week = index + 1;
+                  final selected = week == viewedWeek;
+                  final current = week == currentWeek;
+                  final radius = BorderRadius.circular(13);
+                  void pick() => choose(week);
+                  return Semantics(
+                    key: ValueKey('schedule-week-$week'),
+                    selected: selected,
+                    button: true,
+                    label: current ? '第$week周，本周' : '第$week周',
+                    onTap: pick,
+                    excludeSemantics: true,
+                    child: Material(
+                      color: selected
+                          ? colors.primary
+                          : colors.surfaceContainerHighest,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: radius,
+                        side: current && !selected
+                            ? BorderSide(color: colors.primary, width: 1.5)
+                            : BorderSide.none,
+                      ),
+                      child: InkWell(
+                        borderRadius: radius,
+                        onTap: pick,
+                        child: Center(
+                          child: Text(
+                            '第$week周',
+                            style: labelStyle.copyWith(
+                              color: selected
+                                  ? colors.onPrimary
+                                  : colors.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 }

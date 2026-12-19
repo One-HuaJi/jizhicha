@@ -77,17 +77,22 @@ void main() {
       );
     });
 
-    test('文字内边距与底色形状无关：作者要的是"底色铺满"，不是"文字贴边"', () {
-      // 这条是把两件事拆开：形状只改 padding/radius，
-      // 文字那圈呼吸位始终保留（pure 与非 pure 各一套固定值）。
+    test('文字内边距随格子宽高调整，底色铺满时文字也不贴边', () {
       expect(
-        ScheduleCellLayout.textPaddingFor(pure: false),
-        // 2026-11-02 横向 7/6 -> 5/5，给窄块多约 12% 的每行字数。
+        ScheduleCellLayout.coursePadding(width: 140),
         const EdgeInsets.fromLTRB(5, 6, 5, 6),
       );
       expect(
-        ScheduleCellLayout.textPaddingFor(pure: true),
-        const EdgeInsets.fromLTRB(7, 3, 6, 3),
+        ScheduleCellLayout.coursePadding(width: 49, height: 130),
+        const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+      );
+      expect(
+        ScheduleCellLayout.coursePadding(width: 81, height: 60),
+        const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+      );
+      expect(
+        ScheduleCellLayout.coursePadding(width: 48, height: 36),
+        const EdgeInsets.all(2),
       );
     });
   });
@@ -146,7 +151,10 @@ void main() {
             Widget courseBlock() => Container(
               key: const ValueKey('block'),
               margin: ScheduleCellLayout.blockMargin(fill),
-              padding: ScheduleCellLayout.textPaddingFor(pure: pure),
+              padding: ScheduleCellLayout.coursePadding(
+                width: constraints.maxWidth / 8,
+                height: cellHeight,
+              ),
               decoration: BoxDecoration(
                 color: const Color(0x33000000),
                 borderRadius: ScheduleCellLayout.blockRadius(fill),

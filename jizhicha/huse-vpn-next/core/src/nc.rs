@@ -16,7 +16,8 @@ pub const CMD_NC_DATA: u32 = 0x0100_000a;
 
 /// Successful NC authentication response and the network configuration sent
 /// by the gateway.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Network configuration is consumed by the tunnel, not diagnostic output.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NcAuthReply {
     pub command: u32,
     pub virtual_ip: String,
@@ -28,7 +29,7 @@ pub struct NcAuthReply {
     pub dns_suffix: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProfileRoute {
     pub address: String,
     pub netmask: String,

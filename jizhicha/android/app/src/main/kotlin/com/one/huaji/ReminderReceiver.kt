@@ -10,13 +10,11 @@ import android.content.Intent
 
 /// 上课提醒闹钟触发后的广播接收器：弹系统通知，并重新调度下一节课。
 class ReminderReceiver : BroadcastReceiver() {
+    companion object {
+        const val NOTIFICATION_ID = 1001
+    }
 
     override fun onReceive(context: Context, intent: Intent) {
-        val name = intent.getStringExtra("name") ?: ""
-        val start = intent.getStringExtra("start") ?: ""
-        val teacher = intent.getStringExtra("teacher") ?: ""
-        val room = intent.getStringExtra("room") ?: ""
-
         // onReceive 默认在**广播主线程**同步执行，而下面这两步都要读盘：
         //   - showNotification 会走 packageManager / NotificationManager；
         //   - scheduleNextReminder 内部是 AppWidget.readJson + readSettings
@@ -40,7 +38,13 @@ class ReminderReceiver : BroadcastReceiver() {
             try {
                 // showNotification 在后台线程调用 NotificationManager 是安全的：
                 // 这些都是 Binder 调用，本身与线程无关，通知内容与既有行为完全一致。
-                showNotification(appContext, name, start, teacher, room)
+                showNotification(
+                    appContext,
+                    intent.getStringExtra("name").orEmpty(),
+                    intent.getStringExtra("start").orEmpty(),
+                    intent.getStringExtra("teacher").orEmpty(),
+                    intent.getStringExtra("room").orEmpty(),
+                )
                 // 弹完后重新调度下一节课的提醒。
                 AppWidget.scheduleNextReminder(appContext)
             } catch (t: Throwable) {
@@ -96,7 +100,7 @@ class ReminderReceiver : BroadcastReceiver() {
         }
 
         val detail = if (teacher.isNotEmpty() || room.isNotEmpty()) {
-            teacher + " · " + room
+            listOf(teacher, room).filter { it.isNotBlank() }.joinToString(" · ")
         } else {
             ""
         }
@@ -135,6 +139,6 @@ class ReminderReceiver : BroadcastReceiver() {
                 },
             )
         if (pending != null) builder.setContentIntent(pending)
-        manager.notify(1001, builder.build())
+        manager.notify(NOTIFICATION_ID, builder.build())
     }
 }

@@ -1,12 +1,5 @@
-// 课表页职责：**一个课程块**的渲染（含点击弹详情）。
-//
-// 为什么从 part 的 `_buildCourseEntry` 里搬出来成公开 widget：
-//  - 课块是本次改造的视觉主体（彩色底、错峰提示、一屏压缩的字号档位都落在
-//    这里），而 part 文件的私有方法**单元测试摸不到**，只能靠 pump 整个
-//    `SchedulePage`（它初始化要读 `%APPDATA%` 的真实缓存，测试里不可控）。
-//    搬成公开 widget 后，"点击课块 → 弹详情"这条链路可以用真组件测到；
-//  - 渲染纪律不变：整表无边框，一个元素只有一个视觉信号，高亮只作用在
-//    课块底色上。搬动只是把代码搬家 + 加了一层 InkWell。
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../app_settings.dart';
@@ -17,12 +10,7 @@ import 'schedule_course_detail.dart';
 import 'schedule_fit_layout.dart';
 import 'schedule_peak_style.dart';
 
-/// 一个课程块的渲染。
-///
-/// 配色（是否彩色、是否本周高亮）、几何（铺满/圆角）、字号档位（系统字号 +
-/// 一屏压缩档）全部在这里落地；决策本身来自各自的公开库：
-/// [ScheduleCourseColors]、[ScheduleCellLayout]、[ScheduleFitLayout]、
-/// [SchedulePeakStyle]。
+/// 一个课块。整表只决定行高，每门课根据自己的文字和实际格宽排版。
 class ScheduleCourseBlock extends StatelessWidget {
   const ScheduleCourseBlock({
     super.key,
@@ -33,21 +21,25 @@ class ScheduleCourseBlock extends StatelessWidget {
     this.density,
   });
 
-  /// 课表数据里的一门课（`day`/`time`/`name`/`teacher`/`room`/`weeks`）。
   final Map<String, String> course;
-
-  /// 窄屏（手机）：用一套更小的基准字号。
   final bool isNarrow;
-
-  /// 本块是否属于"本周"（由它所在冲突簇的 `highlighted` 决定）。
   final bool highlighted;
-
-  /// 课表设置；为 null 时用 [AppSettings] 的默认值（等价于"全部默认"）。
   final AppSettings? settings;
-
-  /// 一屏压缩的行内预算（`ScheduleFitLayout.plan` 的产物）。
-  /// null = 不压缩，保持改造前的"按内容自然高度"。
   final ScheduleFitPlan? density;
+
+  // 教务原文可能是「1-4,9-12(周)[03-04节]」。保留分段、单双周等限定，
+  // 只删除重复的节次标注和括号，详情页仍显示原文。
+  static final _lessonSuffix = RegExp(r'\[\s*\d+[\d,\s-]*节\s*\]');
+  static final _weekUnit = RegExp(r'[（(]周[）)]');
+
+  String get _weeks {
+    final raw = (course['weeks'] ?? '')
+        .replaceAll(_lessonSuffix, '')
+        .replaceAll(_weekUnit, '周')
+        .trim();
+    if (raw.isEmpty || raw.contains('周')) return raw;
+    return '$raw周';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -55,259 +47,313 @@ class ScheduleCourseBlock extends StatelessWidget {
     final name = (course['name'] ?? '').trim();
     final teacher = (course['teacher'] ?? '').trim();
     final room = (course['room'] ?? '').trim();
-    final pure =
-        MediaQuery.sizeOf(context).shortestSide < 600 &&
-        MediaQuery.orientationOf(context) == Orientation.landscape;
-    final colorScheme = Theme.of(context).colorScheme;
-    final plan = (density?.compressed ?? false) ? density : null;
-
-    // 定高行的两条铁律：所有文字单行（否则 RenderFlex overflow），
-    // 次要行按预算取舍。pure（窄屏横屏）本来就只有单行，口径一致。
-    final singleLine = pure || plan != null;
-    final nameMaxLines = plan?.nameMaxLines ?? 1;
-    // 压缩态（一屏显示、竖屏）：**纵向折行 + 整体等比缩小**，不再用"单行+省略号"。
-    // 实测 7 天并列时一块只有约 32~37 逻辑像素宽，课名一行只放得下 3 个汉字，
-    // 单行省略号必然把「逸夫楼903」「一门名字很长的课程」砍掉
-    // （作者 2026-11-02："还会存在显示不完全的问题"）。
-    // pure（窄屏横屏）保持原口径：那一行本来就只有一行的高度。
-    final wrapCompact = plan != null && !pure;
-
-    final fillSetting = s.courseCellFill;
-    final courseFill = ScheduleCourseColors.fill(
+    final weeks = _weeks;
+    final scheme = Theme.of(context).colorScheme;
+    final fill = ScheduleCourseColors.fill(
       enabled: s.courseColorEnabled,
       highlighted: highlighted,
-      scheme: colorScheme,
+      scheme: scheme,
       courseName: name,
     );
     final nameInk = ScheduleCourseColors.nameInk(
       enabled: s.courseColorEnabled,
       highlighted: highlighted,
-      scheme: colorScheme,
+      scheme: scheme,
       courseName: name,
     );
-    final courseSubText = ScheduleCourseColors.subInk(
+    final subInk = ScheduleCourseColors.subInk(
       enabled: s.courseColorEnabled,
       highlighted: highlighted,
-      scheme: colorScheme,
+      scheme: scheme,
       courseName: name,
     );
 
-    final textScale = plan?.textScale ?? 1.0;
-    final textDelta = (s.scheduleTextSize - 1).toDouble();
-    final nameSize =
-        ((isNarrow ? AppDimens.courseNameNarrow : AppDimens.courseNameWide) +
-            textDelta) *
-        textScale;
-    final subSize =
-        ((isNarrow ? AppDimens.courseSubNarrow : AppDimens.courseSubWide) +
-            textDelta) *
-        textScale;
+    final plan = density?.compressed == true ? density : null;
+    final radius = ScheduleCellLayout.blockRadius(s.courseCellFill);
+    final margin = ScheduleCellLayout.blockMargin(s.courseCellFill);
+    final delta = (s.scheduleTextSize - 1).toDouble();
+    // 矮行也保留可读的字号，空间不足时先并排、再减少文字行数。
+    final nameSize = isNarrow
+        ? AppDimens.courseNameNarrow + 1 + delta
+        : AppDimens.courseNameWide + delta;
+    final subSize = isNarrow
+        ? AppDimens.courseSubNarrow + 1.5 + delta
+        : AppDimens.courseSubWide + delta;
+    final titleStyle = TextStyle(
+      fontWeight: FontWeight.w700,
+      fontSize: nameSize,
+      height: 1.2,
+      color: name.isEmpty ? subInk : nameInk,
+    );
+    final subStyle = TextStyle(fontSize: subSize, height: 1.15, color: subInk);
+    final peak = SchedulePeakStyle.courseHint(
+      enabled: s.peakShiftEnabled,
+      time: course['time'] ?? '',
+      room: room,
+    );
 
-    // 错峰提示行：只有"所属组 ≠ 基准组 B 组"的课会拿到内容。
-    // 压缩态下还要看行内预算（[ScheduleFitPlan.showPeakHint]）。
-    final peakHint = singleLine && plan == null
-        ? null
-        : (plan?.showPeakHint ?? true)
-        ? SchedulePeakStyle.courseHint(
-            enabled: s.peakShiftEnabled,
-            time: course['time'] ?? '',
-            room: course['room'],
-            compact: plan != null,
-          )
-        : null;
-    final showTeacher = teacher.isNotEmpty && (plan?.showTeacher ?? true);
-    final showRoom = room.isNotEmpty && (plan?.showRoom ?? true);
-
-    final radius = ScheduleCellLayout.blockRadius(fillSetting);
-    final blockMargin = ScheduleCellLayout.blockMargin(fillSetting);
-    // 压缩态：让每个课块**填满本行高度**。这样同一大节内所有块的上下
-    // 边缘都对齐，整张表是一道道整齐的色带，而不是"内容撑多高就多高"
-    // 的碎块（作者 2026-11-01 的"不美观"就是这个）。
-    final rowHeight = plan?.rowHeight;
-    final blockHeight = rowHeight == null
-        ? null
-        : (rowHeight - (blockMargin?.bottom ?? 0) - 1)
-              .clamp(20.0, rowHeight)
-              .toDouble();
     return Container(
-      margin: blockMargin,
-      height: blockHeight,
+      margin: margin,
+      height: plan == null ? null : plan.rowHeight! - (margin?.vertical ?? 0),
       child: Material(
         color: Colors.transparent,
         child: InkWell(
           borderRadius: radius,
-          // 点课块 → 课程详情。涟漪即可，**不改**底色与形状：
-          // 底色仍然只有"本周高亮"一个信号（见文件头的渲染纪律）。
           onTap: () => ScheduleCourseDetailDialog.show(
             context,
             course: course,
             settings: s,
           ),
           child: Ink(
-            padding: ScheduleCellLayout.textPaddingFor(pure: pure),
-            decoration: BoxDecoration(color: courseFill, borderRadius: radius),
-            child: _compactText(
-              wrap: wrapCompact,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                // 纵向对齐分两种：
-                //  - wrapCompact（压缩态竖屏）：文字按真实宽度折行后，整块的
-                //    垂直位置交给外层 FittedBox 居中，这里从顶部顺排即可；
-                //  - 其余压缩场景（pure）：spaceEvenly 把多余高度均分到行间，
-                //    避免 center 造成的"上下空很多、中间挤一坨"。
-                mainAxisAlignment: wrapCompact
-                    ? MainAxisAlignment.start
-                    : (plan != null
-                          ? MainAxisAlignment.spaceEvenly
-                          : MainAxisAlignment.center),
-                children: [
-                  Text(
-                    name.isNotEmpty ? name : '(未知课程)',
-                    softWrap: wrapCompact ? true : !singleLine,
-                    maxLines: wrapCompact
-                        ? 8
-                        : (singleLine ? nameMaxLines : null),
-                    overflow: (wrapCompact || singleLine)
-                        ? TextOverflow.ellipsis
-                        : null,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: nameSize,
-                      height: 1.25,
-                      color: name.isNotEmpty ? nameInk : courseSubText,
-                    ),
-                  ),
-                  if (showTeacher)
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top: (pure || plan != null) ? 1 : 2,
-                      ),
-                      child: Text(
-                        '@$teacher',
-                        softWrap: wrapCompact ? true : !singleLine,
-                        maxLines: wrapCompact ? 4 : (singleLine ? 1 : null),
-                        overflow: (wrapCompact || singleLine)
-                            ? TextOverflow.ellipsis
-                            : null,
-                        style: TextStyle(
-                          fontSize: subSize,
-                          height: 1.2,
-                          color: courseSubText,
+            decoration: BoxDecoration(color: fill, borderRadius: radius),
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final fixed = plan != null && box.hasBoundedHeight;
+                final padding = ScheduleCellLayout.coursePadding(
+                  width: box.maxWidth,
+                  height: fixed ? box.maxHeight : null,
+                );
+                final bounds = box.deflate(padding);
+                final content = _CourseContent(
+                  title: _Line(name.isEmpty ? '(未知课程)' : name, titleStyle),
+                  teacher: teacher.isEmpty
+                      ? null
+                      : _Line('@$teacher', subStyle),
+                  room: room.isEmpty ? null : _Line(room, subStyle),
+                  weeks: weeks.isEmpty ? null : _Line(weeks, subStyle),
+                  peak: peak == null
+                      ? null
+                      : _Line.peak(
+                          peak,
+                          subStyle.copyWith(
+                            color: SchedulePeakStyle.accentFor(fill),
+                          ),
                         ),
-                      ),
-                    ),
-                  if (showRoom)
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top: (pure || plan != null) ? 1 : 2,
-                      ),
-                      child: Text(
-                        room,
-                        softWrap: wrapCompact ? true : !singleLine,
-                        maxLines: wrapCompact ? 4 : (singleLine ? 1 : null),
-                        overflow: (wrapCompact || singleLine)
-                            ? TextOverflow.ellipsis
-                            : null,
-                        style: TextStyle(
-                          fontSize: subSize,
-                          height: 1.2,
-                          color: courseSubText,
-                        ),
-                      ),
-                    ),
-                  if (peakHint != null)
-                    _buildPeakHintLine(
-                      peakHint: peakHint,
-                      accent: SchedulePeakStyle.accentFor(courseFill),
-                      subSize: subSize,
-                      singleLine: singleLine,
-                    ),
-                ],
-              ),
+                );
+                return Padding(
+                  padding: padding,
+                  child: fixed && bounds.hasBoundedWidth
+                      ? content.fit(context, bounds.biggest)
+                      : content.natural(),
+                );
+              },
             ),
           ),
         ),
       ),
     );
   }
+}
 
-  /// 压缩态的文字容器：先按真实宽度折行，整块超高时等比缩小。
-  ///
-  /// ⚠️ FittedBox 会用**无界**约束布局子树，所以里面必须用 ConstrainedBox
-  /// 把宽度钉回块宽；否则 Text 拿到无限宽就不会折行，最后整块被缩成
-  /// 一条横向小字（比省略号还难读）。
-  Widget _compactText({required bool wrap, required Widget child}) {
-    if (!wrap) return child;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final w = constraints.maxWidth;
-        if (!w.isFinite || w <= 0) return child;
-        return FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.center,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minWidth: w, maxWidth: w),
-            child: child,
-          ),
+/// 同一门课的显示顺序与空间取舍。每次布局新建，测量只在等高模式下进行。
+class _CourseContent {
+  _CourseContent({
+    required this.title,
+    this.teacher,
+    this.room,
+    this.weeks,
+    this.peak,
+  });
+
+  final _Line title;
+  final _Line? teacher;
+  final _Line? room;
+  final _Line? weeks;
+  final _Line? peak;
+
+  List<_Line> get _fields => [title, ?teacher, ?room, ?weeks, ?peak];
+
+  Widget natural() => Column(
+    mainAxisSize: MainAxisSize.min,
+    mainAxisAlignment: MainAxisAlignment.center,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: 2,
+    children: [for (final field in _fields) field.build()],
+  );
+
+  Widget fit(BuildContext context, Size size) {
+    if (size.isEmpty) return const SizedBox.shrink();
+    final fields = _fields;
+    for (final field in fields) {
+      field.measure(context, size.width);
+    }
+    const gap = 1.0;
+    const inlineGap = 6.0;
+    // 限制等比缩小幅度。即使是很长的课程名，也不能把整格缩成几像素的小字。
+    const minScale = 0.9;
+    final budget = size.height / minScale;
+    var width = size.width;
+    final rows = <List<_Line>>[];
+
+    double arrange({bool inline = true}) {
+      rows.clear();
+      var height = 0.0;
+      for (final field in fields) {
+        if (field.lines == 0) continue;
+        final previous = rows.lastOrNull;
+        if (inline &&
+            previous != null &&
+            previous.length == 1 &&
+            previous.first != title &&
+            previous.first.lines == 1 &&
+            field.lines == 1 &&
+            previous.first.width + inlineGap + field.width <= width) {
+          height += math.max(0.0, field.height - previous.first.height);
+          previous.add(field);
+        } else {
+          rows.add([field]);
+          height += field.height + gap;
+        }
+      }
+      return height - gap;
+    }
+
+    // 桌面优先逐行显示。高度紧张时同一行可以放下教师和地点、周次和错峰时刻。
+    var height = arrange(inline: false);
+    if (height > size.height) height = arrange();
+    if (height > budget) {
+      // 先按最低可读字号重新折行。窄格有时多放一个字就能省下整行。
+      width = size.width / minScale;
+      for (final field in fields) {
+        field.measure(context, width);
+      }
+      height = arrange();
+    }
+    if (height > budget && peak != null) {
+      final hint = peak!.hint!;
+      final start = hint.body.split(RegExp(r'[–\n-]')).first.trim();
+      fields.last = _Line.peak(
+        SchedulePeakHint(label: hint.label, body: start),
+        peak!.style,
+      )..measure(context, width);
+      height = arrange();
+    }
+
+    // 先减少超长字段的换行，保留每个字段。只有连一行也容不下时才省略次要项。
+    // 错峰时间与分段周次要么完整展示，要么在详情中查看，不显示半截时刻。
+    for (final field in [teacher, title, room]) {
+      if (field == null || height <= budget) continue;
+      final limit = field == title ? 2 : 1;
+      while (field.lines! > limit && height > budget) {
+        field.lines = field.lines! - 1;
+        height = arrange();
+      }
+    }
+    if (height > budget && title.lines! > 1) {
+      title.lines = 1;
+      height = arrange();
+    }
+    if (height > budget) {
+      final omitted = <(_Line, int)>[];
+      for (final field in [
+        teacher,
+        weeks,
+        room,
+        if (peak != null) fields.last,
+      ]) {
+        if (field == null || height <= budget) continue;
+        omitted.add((field, field.lines!));
+        field.lines = 0;
+        height = arrange();
+      }
+      // 同一行原本可能有两个字段。删掉一项未必能省下整行，
+      // 留有横向空间时把能并排显示的内容补回来。
+      for (final (field, lines) in omitted.reversed) {
+        field.lines = lines;
+        if (arrange() > budget) field.lines = 0;
+      }
+      arrange();
+    }
+
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: SizedBox(
+        width: width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          spacing: gap,
+          children: [
+            for (final row in rows)
+              if (row.length == 1)
+                row.first.build()
+              else
+                Row(
+                  spacing: inlineGap,
+                  children: [for (final field in row) field.build()],
+                ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 用实际字体、字号和系统缩放测量一次。每个字段可以自然换行，错峰提示另有底色。
+class _Line {
+  _Line(this.value, this.style) : hint = null;
+  _Line.peak(SchedulePeakHint data, this.style)
+    : value = data.text,
+      hint = data;
+
+  final String value;
+  final TextStyle style;
+  final SchedulePeakHint? hint;
+  int? lines;
+  late double width;
+  late double _lineHeight;
+  double get height => _lineHeight * lines! + (hint == null ? 0 : 2);
+
+  TextSpan get _span => hint == null
+      ? TextSpan(text: value)
+      : TextSpan(
+          children: [
+            TextSpan(
+              text: hint!.label,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+            TextSpan(
+              text: ' ${hint!.body}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
         );
-      },
-    );
+
+  void measure(BuildContext context, double maxWidth) {
+    final inset = hint == null ? 0.0 : 4.0;
+    final painter = TextPainter(
+      text: TextSpan(
+        style: DefaultTextStyle.of(context).style.merge(style),
+        children: [_span],
+      ),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+      locale: Localizations.maybeLocaleOf(context),
+    )..layout(maxWidth: math.max(1.0, maxWidth - inset));
+    lines = math.max(1, painter.computeLineMetrics().length);
+    _lineHeight = painter.height / lines!;
+    width = painter.maxIntrinsicWidth.ceilToDouble() + inset;
+    painter.dispose();
   }
 
-  /// 课块内的错峰提示行。
-  ///
-  /// 改造点（作者原话："看不出这是错峰时间"）：
-  ///  - 与教师/教室副文字**不同色**：用 [SchedulePeakStyle.accentFor] 按底色
-  ///    明暗选的强调色（浅底深赭 / 深底浅琥珀），实测对比度 ≥5.3:1；
-  ///  - **不同字重**：「错峰」两个字 w800，时刻 w600（副文字是默认 w400）；
-  ///  - 一层 **12% 的强调色底纹**（不是边框，本仓课块刻意无边框）把这一行
-  ///    从"三行灰字里的第三行"里拎出来，一眼能看出"这几行时刻是错峰的"。
-  Widget _buildPeakHintLine({
-    required SchedulePeakHint peakHint,
-    required Color accent,
-    required double subSize,
-    required bool singleLine,
-  }) {
-    final Widget rich = Text.rich(
-      TextSpan(
-        children: [
-          TextSpan(
-            text: peakHint.label,
-            style: const TextStyle(
-              fontWeight: FontWeight.w800,
-              letterSpacing: 0.2,
-            ),
-          ),
-          TextSpan(
-            text: ' ${peakHint.body}',
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
-        ],
+  Widget build() {
+    if (hint == null) {
+      return Text(
+        value,
+        style: style,
+        softWrap: true,
+        maxLines: lines,
+        overflow: lines == null ? null : TextOverflow.ellipsis,
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+      decoration: BoxDecoration(
+        color: style.color!.withAlpha(30),
+        borderRadius: BorderRadius.circular(5),
       ),
-      softWrap: !singleLine,
-      maxLines: singleLine ? 1 : null,
-      overflow: singleLine ? TextOverflow.ellipsis : null,
-      style: TextStyle(fontSize: subSize, height: 1.2, color: accent),
-    );
-    return Padding(
-      padding: const EdgeInsets.only(top: 2),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-        decoration: BoxDecoration(
-          color: accent.withAlpha(30),
-          borderRadius: BorderRadius.circular(5),
-        ),
-        // 压缩态（一屏显示）下课块很窄，用 FittedBox 等比缩排兜底：
-        // 宁可字略小一点，也不要出现 "错峰 10:2…" 这种被截断的半截时刻。
-        child: singleLine
-            ? FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: rich,
-              )
-            : rich,
-      ),
+      child: Text.rich(_span, style: style),
     );
   }
 }

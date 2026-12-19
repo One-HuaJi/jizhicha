@@ -93,13 +93,14 @@ class _AppBootstrapPageState extends State<AppBootstrapPage> {
     try {
       final settings = await AppSettings.load();
       if (settings.updateCheckDisabled) return;
-      final info = await fetchLatestRelease();
-      if (info == null || !mounted) return;
-      if (compareVersions(info['version'] ?? '', currentAppVersion) <= 0) {
-        return;
+      final result = await checkForUpdate();
+      // 只有本平台确实有可下载的新包才打扰用户。手动检测仍可查看发布页。
+      if (mounted &&
+          result is UpdateCheckOk &&
+          result.hasUpdate &&
+          result.hasDownload) {
+        await showUpdateDialog(context, result);
       }
-      if (!mounted) return;
-      await showUpdateDialog(context, info['version'] ?? '', info['downloadUrl'] ?? '');
     } catch (_) {
       // 静默失败：网络异常等不打扰用户。
     }

@@ -185,6 +185,7 @@ mixin _ScheduleDiagnosticsSection on _SchedulePageDataSection {
   }
 
   Future<void> _copyToClipboard(String text) async {
+    if (widget.preview) return;
     // 避免对 flutter/services 的硬依赖，调用方式与项目其它地方一致
     await Clipboard.setData(ClipboardData(text: text));
   }

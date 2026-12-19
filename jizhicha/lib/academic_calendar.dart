@@ -22,7 +22,7 @@ class AcademicCalendar {
     '2023-2024-1',
   ];
 
-  // 这些日期仅作为作者维护记录，暂不强制覆盖设置页的手动周次选择。
+  // 当前学期由用户设置的开学日期校准。历史学期表头使用下方日期所在周的周一。
   static final Map<String, DateTime> termStartDates = {
     '2026-2027-1': DateTime(2026, 9, 7),
     '2025-2026-2': DateTime(2026, 3, 1),
@@ -36,10 +36,61 @@ class AcademicCalendar {
   static bool isBeforeLatestTermQueryDate(DateTime now) =>
       now.isBefore(latestTermQueryDate);
 
+  /// 设置里的开学日必须是第一周周一。tryParse 会把 2 月 31 日滚到 3 月，
+  /// 所以还需核对原始年月日，避免悄悄错开一周。
+  static DateTime? parseSemesterStart(String value) {
+    final date = DateTime.tryParse(value);
+    if (date == null ||
+        date.year < 2000 ||
+        date.year > 2100 ||
+        date.weekday != DateTime.monday ||
+        date.toIso8601String().substring(0, 10) != value) {
+      return null;
+    }
+    return date;
+  }
+
+  static List<String> cachedTerms(Iterable<String> available) {
+    final cached = available.toSet();
+    final unknown = cached.difference(terms.toSet()).toList()
+      ..sort((a, b) => b.compareTo(a));
+    return [...terms.where(cached.contains), ...unknown];
+  }
+
+  // 只有当前学期使用个人校准；历史课表和课前提醒均以校历所在周的周一为起点。
+  static DateTime? startMondayFor(
+    String term, {
+    required String semesterStart,
+  }) {
+    if (term == latestTerm) return parseSemesterStart(semesterStart);
+    final date = termStartDates[term];
+    if (date == null) return null;
+    return DateTime(date.year, date.month, date.day - date.weekday + 1);
+  }
+
+  static List<String> startedTerms(
+    Iterable<String> available, {
+    required DateTime now,
+    required String semesterStart,
+  }) {
+    final cached = available.toSet();
+    return terms
+        .where((term) {
+          if (!cached.contains(term)) return false;
+          final start = startMondayFor(term, semesterStart: semesterStart);
+          return start != null && weekNumberFor(start, now) > 0;
+        })
+        .toList(growable: false);
+  }
+
   /// 计算 [now] 落在第几周；第一周从 [start] 当天（周一）算起。
   /// [now] 早于开学日期时返回 0，表示「还没开学」。
   static int weekNumberFor(DateTime start, DateTime now) {
-    final days = now.difference(start).inDays;
+    // 只比较设备上的年月日。按经过的小时数除以 24 会把开学前一晚
+    // 算成第 1 周，在有夏令时的时区还可能晚一小时才切到下周。
+    final today = DateTime.utc(now.year, now.month, now.day);
+    final firstDay = DateTime.utc(start.year, start.month, start.day);
+    final days = today.difference(firstDay).inDays;
     if (days < 0) return 0;
     return (days ~/ 7) + 1;
   }

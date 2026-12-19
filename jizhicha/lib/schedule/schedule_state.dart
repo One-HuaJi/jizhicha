@@ -4,7 +4,8 @@ part of 'schedule_page.dart';
 const _latestScheduleTermsValue = '__latest_schedule_term__';
 const _allScheduleTermsValue = '__all_schedule_terms__';
 
-mixin _SchedulePageShared on State<SchedulePage>, CampusSyncHelpers<SchedulePage> {
+mixin _SchedulePageShared
+    on State<SchedulePage>, CampusSyncHelpers<SchedulePage> {
   final _scheduleRepaintKey = GlobalKey();
   final _scheduleTableRepaintKey = GlobalKey();
   List<String> _terms = const [];
@@ -20,33 +21,61 @@ mixin _SchedulePageShared on State<SchedulePage>, CampusSyncHelpers<SchedulePage
   bool _loadedFromCache = false;
   DateTime? _cachedAt;
   String? _selectedScheduleUpdateTerm;
-  bool _scheduleToolsExpanded = false;
 
   /// 顶部三行（账号状态 / 周次进度条 / 工具行）是否折叠成一行摘要。
   /// 纯 UI 临时状态，刻意不持久化（见 schedule_page.dart 里
   /// `_buildScheduleHeader` 的说明），所以不进 AppSettings。
   bool _headerCollapsed = false;
 
-  // 设置（本地持久化）：本周视图高亮 + 按周筛选，均基于手动选定的"当前周次"。
+  // 仅在页面的设置副本上更新查看周，避免把浏览选择写回全局设置。
+  final _weekSelection = ScheduleWeekSelection();
   AppSettings? _settings;
   void _refreshCampusEnvironment() {
     if (mounted) setState(() {});
     if (mounted && campusEnvironment.consumeDropDetected()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('校园加速器已断开，请重新连接')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('校园加速器已断开，请重新连接')));
     }
   }
 
+  Future<void> _refreshActiveSchedule();
+
   void _reloadSettings() {
     AppSettings.load().then((settings) {
-      if (mounted) setState(() => _settings = settings);
+      if (!mounted) return;
+      final previous = _settings;
+      setState(() {
+        _settings = settings;
+        _syncWeek(DateTime.now());
+      });
+      if (previous != null &&
+          (previous.semesterStartDate != settings.semesterStartDate ||
+              previous.scheduleTimeMode != settings.scheduleTimeMode ||
+              previous.peakShiftEnabled != settings.peakShiftEnabled)) {
+        unawaited(_refreshActiveSchedule());
+      }
     });
   }
 
-  Future<void> _saveSettingsAndRefresh() async {
-    await _settings?.save();
-    notifyAppSettingsChanged();
+  void _syncWeek(DateTime now) {
+    final settings = _settings;
+    if (settings == null) return;
+    _weekSelection.refresh(
+      term: _selectedTerm,
+      semesterStart: settings.semesterStartDate,
+      fallbackWeek: settings.currentWeek,
+      now: now,
+    );
+    settings.currentWeek = _weekSelection.viewedWeek;
+  }
+
+  void _selectWeek(int? week) {
+    if (!mounted || week == null || _settings == null) return;
+    setState(() {
+      _weekSelection.select(week);
+      _settings!.currentWeek = _weekSelection.viewedWeek;
+    });
   }
 
   Future<void> _detectCampusEnvironment() async {
@@ -55,23 +84,13 @@ mixin _SchedulePageShared on State<SchedulePage>, CampusSyncHelpers<SchedulePage
 
   Future<void> _openVpnSetup() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => VpnSetupPage(mode: AppMode.education),
-      ),
+      MaterialPageRoute(builder: (_) => VpnSetupPage(mode: AppMode.education)),
     );
     if (mounted) await _detectCampusEnvironment();
   }
 
   // 设置未加载完成时的兜底：两功能都关、周次 1。
   AppSettings get _s => _settings ?? AppSettings();
-
-  /// 当前日期是否已经超过本学期的 20 周范围。
-  bool get _semesterEnded {
-    final start = DateTime.tryParse(_s.semesterStartDate);
-    if (start == null) return false;
-    return AcademicCalendar.weekNumberFor(start, DateTime.now()) >
-        AcademicCalendar.weeksPerAcademicYear;
-  }
 
   /// 应用"按周筛选"：开启时只保留当前周次有课的课程。
   List<Map<String, String>> get _visibleCourses {
@@ -170,5 +189,4 @@ mixin _SchedulePageShared on State<SchedulePage>, CampusSyncHelpers<SchedulePage
     _layout = _ScheduleTableLayout(orderedTimes: orderedTimes, cells: cells);
     return _layout;
   }
-
 }
