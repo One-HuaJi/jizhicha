@@ -159,8 +159,10 @@ val releaseAbi = when (requestedPlatforms) {
 // Rust 的 jniLibs 与 ONNX 等 AAR，切换 ABI 时 Gradle 也能正确重算任务输入。
 androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
     val abi = releaseAbi ?: return@onVariants
-    // GitHub 分发优先减小下载量；本地构建仍由系统直接从 APK 加载原生库。
-    if (providers.gradleProperty("jizhichaGithubApk").orNull.toBoolean()) {
+    // Windows 下 Flutter 可能把 Gradle 环境变量名转成全大写。
+    val githubApk = providers.gradleProperty("jizhichaGithubApk")
+        .orElse(providers.gradleProperty("JIZHICHAGITHUBAPK"))
+    if (githubApk.orNull.toBoolean()) {
         variant.packaging.jniLibs.useLegacyPackaging.set(true)
     }
     val excludedAbis = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64") - abi
