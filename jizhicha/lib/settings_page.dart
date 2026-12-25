@@ -11,6 +11,7 @@ import 'fitness_store.dart';
 import 'schedule_background_setting.dart';
 import 'schedule_cache_store.dart';
 import 'schedule_time.dart';
+import 'teaching_plan_store.dart';
 import 'theme.dart';
 import 'update_check.dart';
 import 'widget_schedule_store.dart';
@@ -172,6 +173,8 @@ class _SettingsPageState extends State<SettingsPage> {
       // is cleared while current account context still exists.
       await campusEnvironment.logout();
       final credentialsDeleted = await CredentialStore.deleteAll();
+      final teachingDeleted = await TeachingPlanStore.clearAll();
+      final sessionsDeleted = await TeachingPlanStore.clearWebProfiles();
       final userDataDeleted = await UserDataCacheStore.clearAll();
       final scheduleDeleted = await ScheduleCacheStore.clearAll();
       // Widget data is a global file, not account-namespaced. Clear JSON and
@@ -186,6 +189,8 @@ class _SettingsPageState extends State<SettingsPage> {
       final failures = <String>[
         // 用用户能理解的名称，而不是内部存储名（UserDataCacheStore 之类）。
         if (!credentialsDeleted) '保存的账号密码',
+        if (!teachingDeleted) '评教账号、方案与日志',
+        if (!sessionsDeleted) '教学评价登录信息',
         if (!userDataDeleted) '成绩与课表',
         if (!scheduleDeleted) '旧课表缓存',
       ];

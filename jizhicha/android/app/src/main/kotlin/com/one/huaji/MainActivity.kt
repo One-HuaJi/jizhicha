@@ -19,6 +19,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "com.one.huaji/android_vpn"
         private const val WIDGET_CHANNEL = "com.one.huaji/widget_settings"
+        private const val TEACHING_PROFILE_CHANNEL = "com.one.huaji/teaching_profile"
         private const val NOTIFICATION_PERMISSION_REQUEST = 1001
     }
 
@@ -117,7 +118,19 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TEACHING_PROFILE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "clearAllProfiles" -> result.success(TeachingEvaluationProfile.clearAll())
+                    else -> result.notImplemented()
+                }
+            }
+
         CampusRepair.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            TeachingEvaluationFactory.TYPE,
+            TeachingEvaluationFactory(flutterEngine.dartExecutor.binaryMessenger),
+        )
         CampusMapGeolocation.register(this, flutterEngine)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             OfflineCampusMapFactory.TYPE,

@@ -63,7 +63,8 @@ param(
     [switch]$SkipBuild,
     [switch]$NoCopy,
     [bool]$KeepWorkDir = $true,
-    [switch]$ForGitHub
+    [switch]$ForGitHub,
+    [switch]$TeachingDiagnostics
 )
 
 Set-StrictMode -Version Latest
@@ -71,6 +72,9 @@ $ErrorActionPreference = 'Stop'
 
 $script:RepoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)      # .../jizhicha
 $isDesktop = $Target -eq 'windows-x64'
+if ($TeachingDiagnostics -and ($ForGitHub -or $Target -notin 'android-arm64', 'android-x64' -or $SkipBuild)) {
+    throw '教学评价诊断仅用于单独构建的 Android 内测包'
+}
 $releaseTools = Join-Path (Split-Path -Parent $RepoRoot) 'tool'
 $script:ToolDir = Join-Path $RepoRoot 'tool'
 $script:GateScript = Join-Path $ToolDir 'check_release_artifacts.ps1'
@@ -98,7 +102,7 @@ $privateFiles = @(
     'schedule_background.jpg', 'schedule_background.jpeg', 'schedule_background.png',
     'schedule_background.webp', 'schedule_background.bmp', 'schedule_background.gif'
 )
-$ExcludeFilePatterns = @('*.env', '.env', '.env.*', '*.pem', '*.key', '.flutter-plugins-dependencies', '*.log', 'local.properties', 'HANDOFF.md', '*.jks', '*.keystore', '*.p12', '*.pfx', 'key.properties', '*.apk', '*.zip', '*.aab', '*.iml')
+$ExcludeFilePatterns = @('*.env', '.env', '.env.*', '*.pem', '*.key', '.flutter-plugins-dependencies', '*.log', 'local.properties', 'HANDOFF*.md', '*.jks', '*.keystore', '*.p12', '*.pfx', 'key.properties', '*.apk', '*.zip', '*.aab', '*.iml')
 
 function Get-SafePathLabel {
     param([string]$p)
@@ -340,7 +344,7 @@ if ($null -ne $privateHit) {
 
 # 脱敏目录里**绝不能**有签名密钥文件
 $keyHits = Get-ChildItem -LiteralPath $src -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension -in '.jks', '.keystore', '.p12', '.pfx' -or $_.Name -eq 'key.properties' -or $_.Name -eq 'HANDOFF.md' }
+    Where-Object { $_.Extension -in '.jks', '.keystore', '.p12', '.pfx' -or $_.Name -eq 'key.properties' -or $_.Name -like 'HANDOFF*.md' }
 $keyHits = @($keyHits)
 if ($keyHits.Count -gt 0) {
     Write-Err ("脱敏目录里仍有不该出现的文件 {0} 个，已中止并清理:" -f $keyHits.Count)
@@ -382,7 +386,12 @@ if (-not $SkipBuild) {
             $oldCompact = $env:ORG_GRADLE_PROJECT_jizhichaGithubApk
             try {
                 if ($ForGitHub) { $env:ORG_GRADLE_PROJECT_jizhichaGithubApk = 'true' }
-                & flutter build apk --release --no-pub --target-platform $Target
+                $extraArgs = @()
+                if ($TeachingDiagnostics) {
+                    $extraArgs += '--dart-define=JIZHICHA_EVALUATION_LOG=true'
+                    $extraArgs += "--dart-define=JIZHICHA_EVALUATION_BUILD=$Version"
+                }
+                & flutter build apk --release --no-pub --target-platform $Target @extraArgs
                 if ($LASTEXITCODE -ne 0) { Write-Err 'APK 构建失败'; exit 7 }
             } finally {
                 $env:ORG_GRADLE_PROJECT_jizhichaGithubApk = $oldCompact

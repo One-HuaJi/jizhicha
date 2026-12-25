@@ -17,10 +17,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       final tiles = find.byType(ListTile);
-      expect(tiles, findsNWidgets(5));
-      expect(find.byType(Divider), findsNWidgets(4));
+      expect(tiles, findsNWidgets(6));
+      expect(find.byType(Divider), findsNWidgets(5));
       final titleX = tester.getTopLeft(find.text('校园地图')).dx;
-      for (final title in ['体测计算器', '综测计算器', '抢课', '报修']) {
+      for (final title in ['体测计算器', '综测计算器', '教学评价', '抢课', '报修']) {
         expect(tester.getTopLeft(find.text(title)).dx, titleX);
       }
       final trailingX = tester

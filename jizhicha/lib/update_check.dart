@@ -10,7 +10,7 @@ import 'app_settings.dart';
 // ==================== 更新检测 ====================
 
 /// 当前应用版本（与 pubspec.yaml 的 version 保持一致）。
-const String currentAppVersion = '1.1.2';
+const String currentAppVersion = '1.1.3';
 
 /// Releases 页面（供"检测失败时用浏览器打开"的兜底入口）。
 const String releasesPageUrl =

@@ -15,8 +15,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # of the product and file versions while build-number is used as the build suffix.
 # v1.0.9 的 split-per-abi 使 x86_64 达到 14900，高于 v1.1.1 的 ARM64 (13001)。
 # 现在分别构建两个单架构 APK，共用高于两条升级路径的 versionCode。
-# 仍属 1.1.2 开发周期。15002 用于覆盖本地试装过的 15001 包。
-version: 1.1.2+15004
+version: 1.1.3+15011
 
 environment:
   sdk: ^3.12.2
@@ -74,6 +73,17 @@ flutter:
   uses-material-design: true
 
   assets:
+    # Windows 与 Android 共用同一批 DOM 规则。Android 仍由原生 assets 加载。
+    - path: android/app/src/main/assets/teaching_login.js
+      platforms: [windows]
+    - path: android/app/src/main/assets/teaching_navigation.js
+      platforms: [windows]
+    - path: android/app/src/main/assets/teaching_grades.js
+      platforms: [windows]
+    - path: android/app/src/main/assets/teaching_roster.js
+      platforms: [windows]
+    - path: android/app/src/main/assets/teaching_rubric.js
+      platforms: [windows]
     - assets/campus_repair.png
     - assets/models/ddddocr_common_old.onnx
     - assets/campus_map/

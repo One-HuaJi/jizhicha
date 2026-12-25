@@ -8,6 +8,7 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
+  "teaching_webview.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -55,6 +56,38 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+
+# Use pinned NuGet archives without requiring nuget.exe on PATH. Cache in
+# the build tree; never fetch libraries or scripts at application startup.
+function(teaching_package package version digest)
+  set(dir "${CMAKE_CURRENT_BINARY_DIR}/${package}-${version}")
+  set(archive "${dir}.zip")
+  file(DOWNLOAD
+    "https://api.nuget.org/v3-flatcontainer/${package}/${version}/${package}.${version}.nupkg"
+    "${archive}" EXPECTED_HASH "SHA256=${digest}" TLS_VERIFY ON TIMEOUT 120)
+  if(NOT EXISTS "${dir}/.extracted")
+    file(MAKE_DIRECTORY "${dir}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${archive}"
+      WORKING_DIRECTORY "${dir}" RESULT_VARIABLE error)
+    if(error)
+      message(FATAL_ERROR "Unable to unpack ${package}")
+    endif()
+    file(TOUCH "${dir}/.extracted")
+  endif()
+  target_include_directories(${BINARY_NAME} SYSTEM PRIVATE "${dir}/build/native/include")
+  if(package STREQUAL "microsoft.web.webview2")
+    target_link_libraries(${BINARY_NAME} PRIVATE
+      "${dir}/build/native/x64/WebView2LoaderStatic.lib" version shlwapi ole32)
+    install(FILES "${dir}/LICENSE.txt" "${dir}/NOTICE.txt"
+      DESTINATION "$<TARGET_FILE_DIR:${BINARY_NAME}>/licenses/webview2" COMPONENT Runtime)
+  endif()
+endfunction()
+teaching_package(microsoft.web.webview2 1.0.3650.58
+  911A472128C82AC8BAA0C486C23342CC9DD6E7DC50D754E676726642CA065C60)
+teaching_package(nlohmann.json 3.11.3
+  70DB5F6ADCE6852393468C7CFB540A9232A57F3AA12757F11E29F0767F9EBA68)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/nlohmann-LICENSE.txt"
+  DESTINATION "$<TARGET_FILE_DIR:${BINARY_NAME}>/licenses" COMPONENT Runtime)
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'campus_map_page.dart';
 import 'campus_repair.dart';
 import 'fitness.dart';
+import 'teaching_evaluation_page.dart';
 import 'zongce_page.dart';
 
 /// 「暂未开放」提示的节流时间窗：1.5 秒内不重复弹，避免连点堆积 SnackBar 卡顿。
@@ -24,7 +25,9 @@ void _showComingSoon(BuildContext context) {
 }
 
 class MorePage extends StatelessWidget {
-  const MorePage({super.key});
+  const MorePage({super.key, this.studentId = ''});
+
+  final String studentId;
 
   @override
   Widget build(BuildContext context) {
@@ -53,6 +56,7 @@ class MorePage extends StatelessWidget {
           context,
         ).push(MaterialPageRoute(builder: (_) => const ZongcePage())),
       ),
+      TeachingEvaluationTile(studentId: studentId),
       ListTile(
         leading: const Icon(Icons.bolt_outlined),
         title: const Text('抢课'),

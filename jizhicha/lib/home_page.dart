@@ -151,7 +151,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         case 1:
           return GradesPage(studentId: studentId, preview: demo);
         case 2:
-          return const MorePage();
+          return MorePage(studentId: studentId);
         case 3:
           return SettingsPage(studentId: widget.studentId);
         default:

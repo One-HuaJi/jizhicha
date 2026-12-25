@@ -50,3 +50,12 @@ app.*.map.json
 # 这里显式排除，防止混入。
 /jiui_kits.g.dart
 
+# Signing & local config (never commit)
+*.jks
+*.keystore
+key.properties
+android/local.properties
+HANDOFF_*.md
+*.apk
+*.aab
+
