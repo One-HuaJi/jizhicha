@@ -1,5 +1,14 @@
+import 'dart:async' show TimeoutException;
 import 'dart:convert';
-import 'dart:io' show HttpClient, InternetAddress, Socket;
+import 'dart:io'
+    show
+        ConnectionTask,
+        HttpClient,
+        InternetAddress,
+        SecureSocket,
+        Socket,
+        SocketException,
+        TlsException;
 import 'dart:typed_data';
 
 import 'package:cookie_jar/cookie_jar.dart';
@@ -375,6 +384,108 @@ bool isExpectedJwxtProbeResponse(int? statusCode, String body) {
           (body.contains('强智') || body.contains('教务') || body.contains('验证码')));
 }
 
+enum IntranetProbeFailure {
+  dns,
+  timeout,
+  refused,
+  tls,
+  emptyResponse,
+  http,
+  network,
+}
+
+/// 每次探测独立返回诊断，避免后台健康检查覆盖登录页的轮询结果。
+/// 不保留异常、请求地址或响应正文。
+final class IntranetProbeResult {
+  final IntranetProbeFailure? failure;
+  final int? statusCode;
+  final bool usedDnsFallback;
+
+  const IntranetProbeResult._(
+    this.failure, {
+    this.statusCode,
+    this.usedDnsFallback = false,
+  });
+
+  bool get reachable => failure == null;
+
+  String? get failureReason {
+    final http = statusCode == null ? 'HTTP' : 'HTTP $statusCode';
+    final reason = switch (failure) {
+      null => null,
+      IntranetProbeFailure.dns => 'DNS 解析失败',
+      IntranetProbeFailure.timeout => '连接超时',
+      IntranetProbeFailure.refused => '连接被拒绝',
+      IntranetProbeFailure.tls => 'TLS/证书异常',
+      IntranetProbeFailure.emptyResponse => '$http 空响应',
+      IntranetProbeFailure.http => '$http 服务异常',
+      IntranetProbeFailure.network => '网络异常',
+    };
+    if (reason == null ||
+        !usedDnsFallback ||
+        failure == IntranetProbeFailure.dns) {
+      return reason;
+    }
+    return 'DNS 解析失败，直连探测：$reason';
+  }
+}
+
+IntranetProbeFailure classifyIntranetProbeError(Object error) {
+  if (error is DioException) {
+    switch (error.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.transformTimeout:
+        return IntranetProbeFailure.timeout;
+      case DioExceptionType.badCertificate:
+        return IntranetProbeFailure.tls;
+      case DioExceptionType.badResponse:
+        return error.response?.statusCode == null
+            ? IntranetProbeFailure.network
+            : IntranetProbeFailure.http;
+      case DioExceptionType.cancel:
+        return IntranetProbeFailure.network;
+      case DioExceptionType.connectionError:
+      case DioExceptionType.unknown:
+        final cause = error.error;
+        if (cause != null) return classifyIntranetProbeError(cause);
+    }
+  }
+  if (error is TimeoutException) return IntranetProbeFailure.timeout;
+  if (error is TlsException) return IntranetProbeFailure.tls;
+
+  // dart:io 的错误文本随系统语言变化，优先兼容 Android/Linux、Apple 和 Windows 错误码。
+  final code = error is SocketException ? error.osError?.errorCode : null;
+  final message = switch (error) {
+    SocketException() => '${error.message} ${error.osError?.message ?? ''}',
+    DioException() => error.message ?? '',
+    String() => error,
+    _ => '',
+  }.toLowerCase();
+  if (message.contains('failed host lookup') ||
+      message.contains('host lookup failed') ||
+      message.contains('name or service not known') ||
+      message.contains('temporary failure in name resolution') ||
+      message.contains('no address associated with hostname') ||
+      message.contains('no such host is known') ||
+      const {11001, 11002, 11004}.contains(code)) {
+    return IntranetProbeFailure.dns;
+  }
+  if (const {111, 61, 10061}.contains(code) ||
+      message.contains('econnrefused') ||
+      message.contains('connection refused')) {
+    return IntranetProbeFailure.refused;
+  }
+  if (const {110, 60, 10060}.contains(code) ||
+      message.contains('etimedout') ||
+      message.contains('timed out') ||
+      message.contains('connection timeout')) {
+    return IntranetProbeFailure.timeout;
+  }
+  return IntranetProbeFailure.network;
+}
+
 String _nearbyInputText(html_dom.Element input) {
   html_dom.Element? current = input.parent;
   for (var depth = 0; current != null && depth < 5; depth++) {
@@ -511,8 +622,9 @@ class JwxtClient {
   // Use the official host name for every HTTP request.  The old IP-only Host
   // header works on some StrongSoft deployments, but newer gateways route the
   // plain-HTTP site by virtual host and return a generic page to 172.20.63.226.
-  static const _baseUrl = 'http://jw.huse.cn';
-  static const _baseReferer = 'http://jw.huse.cn/jsxsd/';
+  static const _hostName = 'jw.huse.cn';
+  static const _baseUrl = 'http://$_hostName';
+  static const _baseReferer = '$_baseUrl/jsxsd/';
   static const _hostAddress = '172.20.63.226';
   final CookieJar _cookieJar = CookieJar();
   late Dio _dio;
@@ -619,7 +731,9 @@ class JwxtClient {
   /// 当前绑定的隧道源地址；仅供诊断与测试断言使用。
   String? get vpnSourceAddress => _vpnSourceAddress;
 
-  HttpClient _newDirectHttpClient() {
+  HttpClient _newDirectHttpClient({
+    InternetAddress? Function(Uri)? probeAddress,
+  }) {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 8);
     client.idleTimeout = const Duration(seconds: 8);
@@ -629,21 +743,38 @@ class JwxtClient {
     final source = sourceAddress == null
         ? null
         : InternetAddress.tryParse(sourceAddress);
-    if (source != null) {
-      client.connectionFactory = (uri, proxyHost, proxyPort) {
-        final host = proxyHost ?? uri.host;
+    if (source != null || probeAddress != null) {
+      client.connectionFactory = (uri, proxyHost, proxyPort) async {
+        final host = proxyHost ?? probeAddress?.call(uri) ?? uri.host;
         final port = proxyPort ?? uri.port;
-        return Socket.startConnect(host, port, sourceAddress: source);
+        final task = await Socket.startConnect(
+          host,
+          port,
+          sourceAddress: source,
+        );
+        // 探测使用自定义连接工厂，跟随 HTTPS 重定向时须按目标域名校验证书。
+        if (probeAddress != null &&
+            proxyHost == null &&
+            uri.scheme == 'https') {
+          return ConnectionTask.fromSocket(
+            task.socket.then((s) => SecureSocket.secure(s, host: uri.host)),
+            task.cancel,
+          );
+        }
+        return task;
       };
     }
     return client;
   }
 
-  void _configureDirectHttpClient(Dio client) {
+  void _configureDirectHttpClient(
+    Dio client, {
+    InternetAddress? Function(Uri)? probeAddress,
+  }) {
     // Dio 5.x 的 Windows/Android IO 适配器公开 createHttpClient；使用
     // dynamic 保持现有多平台代码兼容，不把桌面实现暴露给 UI 层。
     (client.httpClientAdapter as dynamic).createHttpClient = () =>
-        _newDirectHttpClient();
+        _newDirectHttpClient(probeAddress: probeAddress);
   }
 
   /// The school JWXT endpoint itself only exposes HTTP. Sensitive requests
@@ -666,20 +797,18 @@ class JwxtClient {
 
   String _b64(String s) => base64Encode(utf8.encode(s));
 
-  /// 探测校园内网（172.20.63.226）是否真正可达。
-  /// 返回 `true` 表示已连入加速器/校园网，可以直接走原路径；
-  /// 返回 `false` 表示本机没有到教务内网的路由（多半是加速器隧道未建好）。
-  ///
-  /// 关键：不能只看 TCP 80 端口是否可达。
-  ///   - 某些网络环境下 172.20.63.226:80 即使没建加速器也能路由到（NAT/暴露到公网等），
-  ///     仅 TCP 通会被误判为"已联通"，实际访问教务页面会失败。
-  ///   - 因此改成发 HTTP GET 到真实的 `/jsxsd/` 登录入口。优先检查强智教务
-  ///     特征字；如果学校更换了页面模板，只要经已验证隧道收到目标服务器的
-  ///     非空 HTTP 响应，也视为连通，避免把模板变化误判成断网。
-  /// 探测用独立 Dio，避免污染主 _dio 的 cookie jar 和错误拦截器。
+  /// 探测教务 HTTP 入口。失败不等于 VPN 隧道已断开。
   Future<bool> checkIntranetReachable({
     Duration timeout = const Duration(seconds: 3),
+  }) async => (await probeIntranet(timeout: timeout)).reachable;
+
+  /// 探测用独立 Dio，不读写主会话的 Cookie，也不经过主会话的错误拦截器。
+  Future<IntranetProbeResult> probeIntranet({
+    Duration timeout = const Duration(seconds: 3),
   }) async {
+    if (timeout <= Duration.zero) {
+      return const IntranetProbeResult._(IntranetProbeFailure.timeout);
+    }
     final probe = Dio(
       BaseOptions(
         baseUrl: _baseUrl,
@@ -699,27 +828,70 @@ class JwxtClient {
         },
       ),
     );
-    _configureDirectHttpClient(probe);
+    var viaIp = false;
+    var jwxtOrigin = true;
+    _configureDirectHttpClient(
+      probe,
+      probeAddress: (uri) {
+        // 只替换教务 HTTP 源的 TCP 目的地址。若改写 URL，相对重定向会把 Host 改回 IP。
+        jwxtOrigin = uri.origin == _baseUrl;
+        return viaIp && jwxtOrigin ? InternetAddress(_hostAddress) : null;
+      },
+    );
+
+    Future<IntranetProbeResult> request(Duration remaining) async {
+      try {
+        final response = await probe
+            .get<String>(
+              '/jsxsd/',
+              options: Options(
+                headers: viaIp ? const {'Host': _hostName} : null,
+              ),
+            )
+            .timeout(remaining);
+        final body = response.data ?? '';
+        // 仍接受模板变化或 4xx 的非空响应；5xx 由 validateStatus 拒绝。
+        final ok =
+            isExpectedJwxtProbeResponse(response.statusCode, body) ||
+            body.trim().isNotEmpty;
+        return IntranetProbeResult._(
+          ok ? null : IntranetProbeFailure.emptyResponse,
+          statusCode: response.statusCode,
+          usedDnsFallback: viaIp,
+        );
+      } catch (error) {
+        return IntranetProbeResult._(
+          classifyIntranetProbeError(error),
+          statusCode: error is DioException ? error.response?.statusCode : null,
+          usedDnsFallback: viaIp,
+        );
+      }
+    }
+
     try {
-      final r = await probe.get<String>('/jsxsd/');
-      final body = r.data ?? '';
-      if (isExpectedJwxtProbeResponse(r.statusCode, body)) return true;
-      // The authenticated tunnel is already bound to the virtual source IP
-      // and this request uses jw.huse.cn as Host. A non-empty HTTP response
-      // from that target is therefore sufficient even when the school swaps
-      // the StrongSoft login template or returns a generic 4xx page.
-      return r.statusCode != null &&
-          r.statusCode! >= 200 &&
-          r.statusCode! < 500 &&
-          body.trim().isNotEmpty;
-    } catch (_) {
-      return false;
+      final timer = Stopwatch()..start();
+      final result = await request(timeout);
+      final remaining = timeout - timer.elapsed;
+      // 不因重定向目标的 DNS 错误重试教务入口；两次请求共享单次探测预算。
+      if (result.failure != IntranetProbeFailure.dns ||
+          !jwxtOrigin ||
+          remaining <= Duration.zero) {
+        return result;
+      }
+      viaIp = true;
+      return await request(remaining);
     } finally {
       probe.close(force: true);
     }
   }
 
-  /// 轮询内网可达性，直到成功或超时。
+  Future<bool> waitForIntranet({
+    Duration timeout = const Duration(seconds: 45),
+    void Function(int attempt, int maxAttempts)? onTick,
+  }) async =>
+      (await waitForIntranetResult(timeout: timeout, onTick: onTick)).reachable;
+
+  /// 轮询内网可达性，直到成功或超时，保留本轮最后一次探测结果。
   ///
   /// ⚠️ **预算必须给足。** 真机实测（Redmi K80 Pro / 校园网）：隧道建立后
   /// 教务端点需要 **6～9 秒**才开始响应，个别情况下超过 30 秒。
@@ -732,22 +904,27 @@ class JwxtClient {
   /// 因此这里默认给 **45 秒**（每次探测 5 秒 + 间隔 1 秒，约 7 次机会），
   /// 并允许调用方通过 [onTick] 展示进度 —— 让用户看到"正在等待网关准备"，
   /// 而不是盯着转圈以为卡死了。
-  Future<bool> waitForIntranet({
+  Future<IntranetProbeResult> waitForIntranetResult({
     Duration timeout = const Duration(seconds: 45),
     void Function(int attempt, int maxAttempts)? onTick,
   }) async {
     const perProbe = Duration(seconds: 5);
     const gap = Duration(milliseconds: 1000);
-    final deadline = DateTime.now().add(timeout);
+    final timer = Stopwatch()..start();
     var attempt = 0;
-    while (DateTime.now().isBefore(deadline)) {
+    var result = const IntranetProbeResult._(IntranetProbeFailure.timeout);
+    while (timer.elapsed < timeout) {
       attempt += 1;
-      if (await checkIntranetReachable(timeout: perProbe)) return true;
+      final remaining = timeout - timer.elapsed;
+      result = await probeIntranet(
+        timeout: remaining < perProbe ? remaining : perProbe,
+      );
+      if (result.reachable) return result;
       onTick?.call(attempt, 7);
-      if (!DateTime.now().add(gap).isBefore(deadline)) break;
+      if (timer.elapsed + gap >= timeout) break;
       await Future<void>.delayed(gap);
     }
-    return false;
+    return result;
   }
 
   /// 加速器原生层报告 connected 后，对校园内网导航站做一次无副作用的数据探测。

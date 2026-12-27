@@ -263,6 +263,7 @@ class CampusVpnService : VpnService() {
             val builder = Builder()
                 .setSession("稽之查")
                 .addAddress(virtualIp, 32)
+            val hostRoutes = mutableSetOf<String>()
             val routes = status.optJSONArray("routes")
             if (routes != null) {
                 for (index in 0 until routes.length()) {
@@ -271,6 +272,7 @@ class CampusVpnService : VpnService() {
                     if (separator <= 0) continue
                     val address = route.substring(0, separator)
                     val prefix = route.substring(separator + 1).toIntOrNull() ?: continue
+                    if (prefix == 32 && !hostRoutes.add(address)) continue
                     if (prefix in 1..32) builder.addRoute(address, prefix)
                 }
             }
@@ -278,13 +280,10 @@ class CampusVpnService : VpnService() {
             // 系统默认 resolver，而 VPN 路由生效后它多半已不可达 —— 用户看到的是
             // 「隧道已连接但所有域名解析失败」。搜索域（dns_suffix）在
             // VpnService.Builder 上没有对应 API，这里**明确不支持**，不装作支持。
-            val dnsServers = status.optJSONArray("dns_servers")
-            if (dnsServers != null) {
-                for (index in 0 until dnsServers.length()) {
-                    val server = dnsServers.optString(index)
-                    if (server.isBlank()) continue
-                    runCatching { builder.addDnsServer(server) }
-                }
+            // 注册 DNS 不会自动把查询流量送进分流隧道，需补齐缺失的主机路由。
+            forEachVpnDnsServer(status, hostRoutes) { server, needsHostRoute ->
+                val added = runCatching { builder.addDnsServer(server) }.isSuccess
+                if (added && needsHostRoute) runCatching { builder.addRoute(server, 32) }
             }
             val descriptor = builder.establish()
                 ?: throw IllegalStateException("Android system network permission was not granted")
@@ -398,4 +397,28 @@ class CampusVpnService : VpnService() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification(text))
     }
+}
+
+internal fun forEachVpnDnsServer(
+    status: JSONObject,
+    hostRoutes: Set<String>,
+    configure: (server: String, needsHostRoute: Boolean) -> Unit,
+) {
+    val dnsServers = status.optJSONArray("dns_servers") ?: return
+    val seen = mutableSetOf<String>()
+    for (index in 0 until dnsServers.length()) {
+        val server = dnsServers.optString(index).trim()
+        if (!isIpv4DnsServer(server) || !seen.add(server)) continue
+        configure(server, server !in hostRoutes)
+    }
+}
+
+private fun isIpv4DnsServer(server: String): Boolean {
+    val parts = server.split('.', limit = 5)
+    if (parts.size != 4) return false
+    for (part in parts) {
+        val octet = part.toIntOrNull() ?: return false
+        if (octet !in 0..255 || octet.toString() != part) return false
+    }
+    return parts[0].toInt() in 1..223 && parts[0] != "127"
 }

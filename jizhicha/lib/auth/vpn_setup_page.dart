@@ -18,6 +18,11 @@ import '../vpn_session.dart';
 import 'auth_shared.dart';
 import 'education_login_page.dart';
 
+String intranetUnavailableMessage(IntranetProbeResult result) {
+  final reason = result.failureReason;
+  return '隧道已建立，但教务内网暂不可达${reason == null ? '' : '（$reason）'}，请稍后重试。';
+}
+
 class VpnSetupPage extends StatefulWidget {
   final AppMode mode;
   final String? initialNotice;
@@ -106,18 +111,7 @@ class _VpnSetupPageState extends State<VpnSetupPage>
     });
   }
 
-  /// 隧道已就绪后进入目标页。
-  ///
-  /// **这里是"能不能用教务"的判定点。** 状态机里的探测只看 `ns.huse.cn`，
-  /// 而实测该域名在部分校园网段**完全不可达**（curl 返回 000），因此它只用于
-  /// 显示在线与否，**不能**用来否决连接。真正决定放不放行的是对**目标端点**
-  /// 的轮询（`waitForIntranet` → 172.20.63.226/jsxsd/）。
-  ///
-  /// 若轮询失败但**隧道仍在**，不再判定为失败 —— 因为：
-  ///   1. 教务端点本身偶发慢/被 QoS，多等一次往往就通了；
-  ///   2. 用户已经完成认证，此时把隧道拆掉重来体验极差；
-  ///   3. 真正不可用时，下一个页面自己的请求会给出更准确的错误。
-  /// 所以这里只在"隧道确实没了"时报错，否则带提示放行。
+  /// 隧道和教务入口都就绪后进入目标页。仅教务探测失败时保留隧道，允许重试。
   Future<void> _openTarget({
     required String studentId,
     required AppMode targetMode,
@@ -126,7 +120,7 @@ class _VpnSetupPageState extends State<VpnSetupPage>
     // 网关需要 6-9 秒（偶尔更久）为新会话准备后端转发链路。把等待过程
     // 显示出来，用户就知道是在"等学校网关"，而不是以为卡死了。
     onProgress?.call('正在等待学校网关准备校内服务…');
-    final campusReady = await JwxtClient().waitForIntranet(
+    final probe = await JwxtClient().waitForIntranetResult(
       onTick: (attempt, _) {
         onProgress?.call(
           attempt <= 1
@@ -142,13 +136,10 @@ class _VpnSetupPageState extends State<VpnSetupPage>
     if (!connected) {
       throw const _VpnConnectException(VpnFailure.tunnelStopped);
     }
-    if (!campusReady) {
-      throw const _VpnConnectException(
+    if (!probe.reachable) {
+      throw _VpnConnectException(
         VpnFailure.gatewayUnreachable,
-        // 已经等了 45 秒还没通，说明这次确实没能就绪。文案要给出**下一步**
-        // 而不是制造焦虑：隧道是好的，再点一次通常就好（网关那边可能刚
-        // 完成准备）。
-        customMessage: '校方握手失败，请再试一次',
+        customMessage: intranetUnavailableMessage(probe),
       );
     }
     if (!mounted) return;
