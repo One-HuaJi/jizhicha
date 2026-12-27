@@ -1,7 +1,9 @@
 // 校园加速器认证与连接页（VpnSetupPage、其私有部件与连接异常类型）。
 import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../app_mode.dart';
 import '../campus_environment.dart';
@@ -57,6 +59,7 @@ class _VpnSetupPageState extends State<VpnSetupPage>
   @override
   void initState() {
     super.initState();
+    if (defaultTargetPlatform == TargetPlatform.linux) return;
     _loadSavedAccounts();
     if (widget.initialNotice != null && widget.initialNotice!.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -271,6 +274,54 @@ class _VpnSetupPageState extends State<VpnSetupPage>
 
   @override
   Widget build(BuildContext context) {
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('连接校园网')),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.all(24),
+              children: [
+                const Text(linuxVpnNotice),
+                const SizedBox(height: 12),
+                const SelectableText(huseVpnUrl),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  icon: const Icon(Icons.open_in_new),
+                  label: const Text('在浏览器打开 husevpn'),
+                  onPressed: () async {
+                    try {
+                      if (await launchUrl(
+                        Uri.parse(huseVpnUrl),
+                        mode: LaunchMode.externalApplication,
+                      )) {
+                        return;
+                      }
+                    } on Exception {
+                      // 没有默认浏览器时保留可复制的地址。
+                    }
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('未能打开浏览器，请复制上方地址访问')),
+                      );
+                    }
+                  },
+                ),
+                const SizedBox(height: 20),
+                const Text('独立工具不会开启稽之查的在线同步。可通过「切换用户」查看本地课表、成绩和 GPA。'),
+                if (!Navigator.canPop(context))
+                  TextButton(
+                    onPressed: () => navigateToBootstrap(context),
+                    child: const Text('进入离线主页'),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     const title = '连接校园网';
     final colorScheme = Theme.of(context).colorScheme;
 
@@ -321,10 +372,6 @@ class _VpnSetupPageState extends State<VpnSetupPage>
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            // 这个分支只在非 Windows、非 Android（实际是 Linux）
-                            // 出现。VPN 核心只为 Windows / Android 编译，所以
-                            // 这里说"不支持"是准确的；原文案"Android 隧道引擎
-                            // 正在接入"是 Android 尚未完成时的残留，已过时。
                             '当前平台暂不支持校园加速器功能。如需在校园外访问教务、图书馆等服务，请在 Windows 或 Android 上使用。',
                             style: TextStyle(
                               color: colorScheme.onSurfaceVariant,

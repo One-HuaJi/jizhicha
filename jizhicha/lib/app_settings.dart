@@ -1,8 +1,7 @@
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform;
 
-import 'package:path_provider/path_provider.dart';
-
+import 'app_documents.dart';
 import 'schedule_time.dart';
 
 // ==================== 设置持久化（本地文件，全程无云端） ====================
@@ -100,7 +99,7 @@ class AppSettings {
     } else {
       // Android / Linux 使用 path_provider 提供的应用文档目录，
       // 避免 FileSystemException: Creation failed '/...' (OS Error: Read-only file system)。
-      final dir = await getApplicationDocumentsDirectory();
+      final dir = await appDocumentsDirectory();
       folder = dir;
     }
     try {

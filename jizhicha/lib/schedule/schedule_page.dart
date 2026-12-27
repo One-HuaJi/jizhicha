@@ -5,7 +5,8 @@ import 'dart:isolate' show Isolate;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
@@ -14,6 +15,7 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
 import '../academic_calendar.dart';
+import '../app_documents.dart';
 import '../app_mode.dart';
 import '../app_settings.dart';
 import '../auth_pages.dart';

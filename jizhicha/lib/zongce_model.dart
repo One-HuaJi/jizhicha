@@ -36,7 +36,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
+import 'app_documents.dart';
 
 /// 从学号与学期推断是「大三大四」还是「大一大二」。
 ///
@@ -388,7 +388,7 @@ class ZongceForm {
   static const _fileName = 'zongce_form.json';
 
   static Future<File> _file() async {
-    final dir = await getApplicationDocumentsDirectory();
+    final dir = await appDocumentsDirectory();
     return File('${dir.path}${Platform.pathSeparator}$_fileName');
   }
 

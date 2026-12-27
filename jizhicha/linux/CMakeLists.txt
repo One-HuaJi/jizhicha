@@ -7,7 +7,7 @@ project(runner LANGUAGES CXX)
 set(BINARY_NAME "jizhicha")
 # The unique GTK application identifier for this application. See:
 # https://wiki.gnome.org/HowDoI/ChooseApplicationID
-set(APPLICATION_ID "com.example.jizhicha")
+set(APPLICATION_ID "com.one.huaji")
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
@@ -73,6 +73,17 @@ set_target_properties(${BINARY_NAME}
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
+
+# The downloaded ONNX Runtime exports only the libonnxruntime.so symlink.
+# Bundle its versioned targets too. Flutter copies the plugin as a file, so
+# its build RPATH must also work when both libraries are in bundle/lib.
+if(TARGET flutter_onnxruntime_plugin AND flutter_onnxruntime_bundled_libraries)
+  set_target_properties(flutter_onnxruntime_plugin PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    BUILD_RPATH_USE_ORIGIN TRUE)
+  file(GLOB ONNX_VERSIONED_LIBS "${flutter_onnxruntime_bundled_libraries}.[0-9]*")
+  list(APPEND PLUGIN_BUNDLED_LIBRARIES ${ONNX_VERSIONED_LIBS})
+endif()
 
 
 # === Installation ===

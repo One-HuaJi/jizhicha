@@ -39,6 +39,10 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
   }
 
   String _scheduleAccountSummary() {
+    if (defaultTargetPlatform == TargetPlatform.linux &&
+        widget.studentId.isEmpty) {
+      return '离线模式 · 点击选择本地账号';
+    }
     if (_loadedFromCache) {
       return '账号 ${widget.studentId} · 本地课表'
           '${_cachedAt == null ? '' : ' · ${formatCachedAt(_cachedAt!)}'}';
@@ -261,7 +265,10 @@ mixin _ScheduleStatusSection on _SchedulePageDataSection {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _loadedFromCache
+                        defaultTargetPlatform == TargetPlatform.linux &&
+                                widget.studentId.isEmpty
+                            ? _scheduleAccountSummary()
+                            : _loadedFromCache
                             ? '账号 ${widget.studentId}'
                             : '账号 ${widget.studentId} · 暂无课表',
                         maxLines: 1,

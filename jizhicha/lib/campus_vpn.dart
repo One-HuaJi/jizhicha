@@ -8,6 +8,8 @@ import 'dart:ffi' as ffi;
 import 'dart:io' show File, Platform;
 
 import 'package:ffi/ffi.dart' as ffi_utils;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'credential_store.dart';
@@ -17,6 +19,9 @@ import 'vpn_session.dart'
         VpnFailureText,
         classifyVpnError,
         windowsVpnFailureFromStatus;
+
+const huseVpnUrl = 'https://github.com/One-HuaJi/husevpn';
+const linuxVpnNotice = 'Linux 暂不支持内置校园加速器。如需访问校园网，请使用独立工具 husevpn。';
 
 typedef _ConnectNative =
     ffi.Int32 Function(
@@ -151,18 +156,25 @@ class AcceleratorPermissionDenied implements Exception {
 }
 
 class CampusVpnLauncher {
+  static bool get supported =>
+      defaultTargetPlatform != TargetPlatform.linux &&
+      (Platform.isAndroid || Platform.isWindows);
+
   /// 由 main.dart 注入：隧道状态变化时同步教务 HTTP 探测的源地址。
   static void Function(String?)? onSourceAddressChanged;
   static final _EmbeddedVpnBindings _bindings = _EmbeddedVpnBindings();
 
   static void shutdownNow() {
-    if (Platform.isWindows) _bindings.shutdown();
+    if (supported && Platform.isWindows) _bindings.shutdown();
   }
 
-  Future<void> start() async => _bindings.ensureLoaded();
+  Future<void> start() async {
+    if (supported) _bindings.ensureLoaded();
+  }
 
   /// 获取当前隧道状态。读取失败时视为未连接，避免状态接口异常阻断页面跳转。
   Future<Map<String, dynamic>?> currentStatus() async {
+    if (!supported) return null;
     try {
       if (Platform.isAndroid) return await _bindings.androidStatus();
       if (Platform.isWindows) return _bindings.status();
@@ -299,6 +311,9 @@ class CampusVpnLauncher {
     String? authSource,
     void Function(String message)? onProgress,
   }) async {
+    if (!supported) {
+      throw UnsupportedError('内置校园加速器仅支持 Android / Windows。请参阅 $huseVpnUrl');
+    }
     if (Platform.isAndroid) {
       // ⚠️ Android 只做**一次**连接尝试，不在这一层做断开重连循环。
       //
@@ -366,6 +381,7 @@ class CampusVpnLauncher {
 
   Future<void> disconnect() async {
     try {
+      if (!supported) return;
       if (Platform.isAndroid) {
         await _bindings.androidDisconnect();
         return;
@@ -437,6 +453,7 @@ class CampusVpnLauncher {
   Future<bool> waitForCampusNetwork({
     Duration timeout = const Duration(seconds: 90),
   }) async {
+    if (!supported) return false;
     if (Platform.isAndroid) {
       final deadline = DateTime.now().add(timeout);
       while (DateTime.now().isBefore(deadline)) {

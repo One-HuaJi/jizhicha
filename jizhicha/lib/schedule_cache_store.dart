@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
+import 'app_documents.dart';
 
 /// 用本次成功返回的学期成绩替换本地对应学期，同时保留其他学期。
 ///
@@ -105,7 +105,7 @@ class ScheduleCacheStore {
       } catch (_) {}
       return File('$base${Platform.pathSeparator}$_fileName');
     }
-    final dir = await getApplicationDocumentsDirectory();
+    final dir = await appDocumentsDirectory();
     if (!await dir.exists()) await dir.create(recursive: true);
     return File('${dir.path}${Platform.pathSeparator}$_fileName');
   }
@@ -304,7 +304,7 @@ class UserDataCacheStore {
     } else {
       // Android / Linux 必须写到应用沙盒目录，
       // 否则会落到只读根目录而报 FileSystemException(Read-only)。
-      final dir = await getApplicationDocumentsDirectory();
+      final dir = await appDocumentsDirectory();
       root = Directory('${dir.path}${Platform.pathSeparator}$_rootFolderName');
     }
     if (!await root.exists()) await root.create(recursive: true);

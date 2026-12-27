@@ -23,11 +23,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'academic_calendar.dart';
+import 'app_documents.dart';
 import 'credential_store.dart';
 import 'fitness_store.dart';
 import 'schedule_cache_store.dart';
@@ -513,7 +515,7 @@ class _ZongcePageState extends State<ZongcePage> {
           : '_${_nameCtrl.text.trim()}';
       final fileName = '综测加减分自评表$safeName$stamp.docx';
 
-      if (Platform.isAndroid) {
+      if (defaultTargetPlatform != TargetPlatform.linux && Platform.isAndroid) {
         // FileProvider exposes only cache/exports/ (not the complete cache
         // tree). Keep shareable documents in that dedicated, short-lived dir.
         final cache = await getTemporaryDirectory();
@@ -557,6 +559,9 @@ class _ZongcePageState extends State<ZongcePage> {
   }
 
   Future<Directory> _exportDirectory() async {
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      return appDocumentsDirectory();
+    }
     if (Platform.isWindows) {
       final exeDir = File(Platform.resolvedExecutable).parent;
       final dir = Directory('${exeDir.path}${Platform.pathSeparator}screen');
@@ -589,11 +594,15 @@ class _ZongcePageState extends State<ZongcePage> {
 
     // 图片要长期留在导出时可读的位置：复制到应用文档目录，
     // 不能直接用选择器给的临时路径（系统清缓存后会失效）。
-    final dir = await getApplicationDocumentsDirectory();
-    final imgDir = Directory(
-      '${dir.path}${Platform.pathSeparator}zongce_proofs',
-    );
-    if (!await imgDir.exists()) await imgDir.create(recursive: true);
+    final Directory imgDir;
+    try {
+      final dir = await appDocumentsDirectory();
+      imgDir = Directory('${dir.path}${Platform.pathSeparator}zongce_proofs');
+      if (!await imgDir.exists()) await imgDir.create(recursive: true);
+    } on Exception {
+      _toast('无法保存证明图片，请检查文档目录的写入权限');
+      return;
+    }
 
     var added = 0;
     for (final f in picked) {
@@ -1378,7 +1387,9 @@ class _ZongcePageState extends State<ZongcePage> {
         ),
         const SizedBox(height: 6),
         Text(
-          (Platform.isAndroid
+          (defaultTargetPlatform == TargetPlatform.linux
+                  ? '导出到用户文档目录，可用 LibreOffice 或 WPS 编辑'
+                  : Platform.isAndroid
                   ? '导出后弹出系统分享，可直接发给老师；也可选「保存到文件」'
                   : '导出到程序目录下的 screen 文件夹，可用 Word/WPS 直接编辑') +
               (imgCount > 0 ? '\n将嵌入 $imgCount 张证明图' : ''),

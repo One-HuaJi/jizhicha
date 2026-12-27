@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io' show File, Platform;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:path_provider/path_provider.dart';
 
@@ -47,6 +49,7 @@ class WidgetScheduleStore {
   /// 删除 widget JSON、取消旧提醒并刷新为“暂无课表”。
   /// 任一失败都不阻塞主流程，但该方法必须被删除账号/切换账号路径调用。
   static Future<void> clear() async {
+    if (defaultTargetPlatform == TargetPlatform.linux) return;
     try {
       final file = await _file();
       if (await file.exists()) await file.delete();
@@ -66,6 +69,7 @@ class WidgetScheduleStore {
     String? loadedTerm,
     List<Map<String, String>>? loadedCourses,
   }) async {
+    if (defaultTargetPlatform == TargetPlatform.linux) return;
     try {
       final normalized = studentId.trim();
       if (normalized.isEmpty) {

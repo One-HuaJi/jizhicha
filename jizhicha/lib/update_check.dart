@@ -140,6 +140,7 @@ final class UpdateCheckError extends UpdateCheckResult {
 /// 当前进程的 ABI 决定可以安装哪个包。旧版 Windows 和 ARM64 文件名没有架构全称。
 const _packageSuffixes = {
   Abi.windowsX64: ['windows-x64.zip', 'windows.zip'],
+  Abi.linuxX64: ['linux-x64.tar.gz'],
   Abi.androidArm64: ['arm64-v8a.apk', 'arm64.apk'],
   Abi.androidX64: ['x86_64.apk'],
 };
@@ -161,14 +162,19 @@ UpdateCheckOk? parseLatestReleaseJson(
       : releasesPageUrl;
   final assets = data['assets'];
   if (assets is List) {
-    for (final suffix in _packageSuffixes[abi] ?? const <String>[]) {
+    final candidates = [
+      for (final suffix in _packageSuffixes[abi] ?? const <String>[])
+        {'jizhicha-v$version-$suffix', 'jizhicha-$version-$suffix'},
+      // Linux 构建流水线也会产生不带版本号的归档，优先使用上面的带版本包。
+      if (abi == Abi.linuxX64)
+        const {'jizhicha-linux-x64.tar.gz', 'linux-x64.tar.gz'},
+    ];
+    for (final names in candidates) {
       for (final asset in assets.whereType<Map>()) {
         final name = asset['name'];
         final url = asset['browser_download_url'];
         if (name is! String || url is! String || url.trim().isEmpty) continue;
-        final lower = name.toLowerCase();
-        if (lower == 'jizhicha-v$version-$suffix' ||
-            lower == 'jizhicha-$version-$suffix') {
+        if (names.contains(name.toLowerCase())) {
           return UpdateCheckOk(
             version: version,
             downloadUrl: url,
@@ -350,6 +356,22 @@ String describeUpdateCheckFailure(
   return base;
 }
 
+Future<void> _openReleaseLink(BuildContext context, String url) async {
+  final uri = Uri.tryParse(url);
+  try {
+    if (uri != null &&
+        await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      return;
+    }
+  } on Exception {
+    // 未设置默认浏览器或缺少桌面启动服务时，仍可手动复制发布页地址。
+  }
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    const SnackBar(content: SelectableText('未能打开浏览器，请手动访问：$releasesPageUrl')),
+  );
+}
+
 /// 手动检测失败时的对话框：说明原因 + 重试 + 用浏览器打开 Releases。
 ///
 /// 返回 true 表示用户选了"重试"。
@@ -393,10 +415,7 @@ Future<bool> showUpdateCheckFailureDialog(
     ),
   );
   if (retry == null || !retry) {
-    final uri = Uri.tryParse(releasesPageUrl);
-    if (uri != null) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    }
+    if (context.mounted) await _openReleaseLink(context, releasesPageUrl);
     return false;
   }
   return true;
@@ -422,6 +441,8 @@ Future<void> showUpdateDialog(
               Text(result.assetName!),
               if (result.assetName!.toLowerCase().endsWith('.zip'))
                 const Text('请完整解压后运行 jizhicha.exe。'),
+              if (result.assetName!.toLowerCase().endsWith('.tar.gz'))
+                const Text('请完整解压后运行目录中的 jizhicha。'),
               const SizedBox(height: 4),
               CheckboxListTile(
                 value: neverAgain,
@@ -457,10 +478,7 @@ Future<void> showUpdateDialog(
     settings.updateCheckDisabled = true;
     await settings.save();
   }
-  if (doUpdate == true) {
-    final uri = Uri.tryParse(result.downloadUrl);
-    if (uri != null) {
-      launchUrl(uri, mode: LaunchMode.externalApplication);
-    }
+  if (doUpdate == true && context.mounted) {
+    await _openReleaseLink(context, result.downloadUrl);
   }
 }

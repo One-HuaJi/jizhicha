@@ -130,6 +130,11 @@ class CampusEnvironmentController extends ChangeNotifier {
     this.loadAutoConnectCampus = _loadAutoConnectCampusSetting,
   }) : session = session ?? VpnSession(probe: _missingProbe) {
     this.session.addListener(_onSessionChanged);
+    // 没有内置隧道时不恢复 VPN 凭据，也不启动后台轮询。注入的会话独立运行。
+    if (session == null && !CampusVpnLauncher.supported) {
+      _intentReady = _autoConnectReady = Future<void>.value();
+      return;
+    }
     _intentReady = _restoreKeepAliveIntent();
     _autoConnectReady = _refreshAutoConnectCampus(force: true);
     startHealthMonitor();
@@ -162,6 +167,7 @@ class CampusEnvironmentController extends ChangeNotifier {
   final Future<bool> Function() loadAutoConnectCampus;
 
   static Future<bool> _loadAutoConnectCampusSetting() async {
+    if (!CampusVpnLauncher.supported) return false;
     try {
       return (await AppSettings.load()).autoConnectCampus;
     } catch (_) {

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jizhicha/academic_calendar.dart';
+import 'package:jizhicha/app_bootstrap_page.dart';
 import 'package:jizhicha/auth_pages.dart';
 import 'package:jizhicha/campus_environment.dart';
 import 'package:jizhicha/schedule_page.dart';
@@ -44,6 +45,7 @@ class _File extends Fake implements File {
   @override
   Future<bool> exists() async =>
       path.endsWith('profile.json') ||
+      path.endsWith('grades.json') ||
       path.endsWith('jizhicha_settings.json') ||
       path.endsWith('.html');
 
@@ -52,9 +54,21 @@ class _File extends Fake implements File {
     if (path.endsWith('profile.json')) {
       return jsonEncode({
         'studentId': 'demo',
+        'hasGrades': true,
         'scheduleTerms': [_current, _older],
         'savedAt': '2026-09-08T10:20:00',
       });
+    }
+    if (path.endsWith('grades.json')) {
+      return jsonEncode([
+        {
+          'course': '代数',
+          'term': _current,
+          'grade': '85',
+          'credit': '2',
+          'gpa': '3.5',
+        },
+      ]);
     }
     if (path.endsWith('.html')) {
       final current = base64Url
@@ -75,6 +89,7 @@ class _File extends Fake implements File {
       '_v': 7,
       'filterByWeek': false,
       'captchaOcrEnabled': false,
+      'updateCheckDisabled': true,
       'semesterStartDate': monday.toIso8601String().substring(0, 10),
     });
   }
@@ -128,6 +143,35 @@ void main() {
     IOOverrides.global = previous;
     messenger.setMockMethodCallHandler(channel, null);
   });
+
+  testWidgets(
+    'Linux 无凭据可进入主页、选择本地缓存、查看课表和 GPA，并使用离线工具',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1100, 760);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(const MaterialApp(home: AppBootstrapPage()));
+      await tester.pumpAndSettle();
+      expect(find.byType(VpnSetupPage), findsNothing);
+      await _tap(tester, find.text('离线模式 · 点击选择本地账号'));
+      await tester.enterText(find.byType(TextField), 'demo');
+      await _tap(tester, find.text('查看'));
+      expect(find.text('示例课程甲'), findsOneWidget);
+      await _tap(tester, find.text('成绩'));
+      expect(find.text('平均绩点 GPA'), findsOneWidget);
+      expect(find.text('3.50'), findsOneWidget);
+      await _tap(tester, find.text('更多'));
+      await _tap(tester, find.text('体测计算器'));
+      expect(find.text('体测成绩计算器'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('综测计算器'));
+      expect(find.text('综测计算器'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
 
   testWidgets('手机周次和操作在同一行；选择学期、导出与更新范围互不干扰', (tester) async {
     await _show(tester);

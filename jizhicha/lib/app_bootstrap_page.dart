@@ -1,5 +1,6 @@
 import 'dart:async' show unawaited;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'app_mode.dart';
@@ -54,6 +55,13 @@ class _AppBootstrapPageState extends State<AppBootstrapPage> {
     }
 
     if (!mounted) return;
+    // Linux 没有内置隧道，首次启动也要能进入离线工具和设置。
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      setState(
+        () => _destination = HomePage(studentId: account?.username ?? ''),
+      );
+      return;
+    }
     setState(() {
       _destination = account != null
           ? HomePage(studentId: account.username)

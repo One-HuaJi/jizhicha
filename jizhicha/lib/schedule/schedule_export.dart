@@ -91,6 +91,9 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
   }
 
   Future<Directory> _scheduleExportDirectory(ScheduleExportGuard guard) async {
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      return appDocumentsDirectory();
+    }
     if (Platform.isWindows) {
       // 必须用 **exe 所在目录**，不能用 Directory.current。
       // 双击 exe 时两者碰巧一致，但从快捷方式（"起始位置"不同）、开始菜单、
@@ -120,7 +123,7 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
     return '$y$mo${d}_$h$mi${s}_$ms';
   }
 
-  /// 导出课表：Windows 存到 exe 同级 screen/ 目录；Android 存到系统相册；
+  /// 导出课表：Windows 存到 exe 同级 screen/；Linux 存到用户文档；Android 存到相册；
   /// 毫秒时间戳避免连续导出互相覆盖。
   Future<void> _exportSchedule(_ScheduleExportFormat format) async {
     if (!_canStartExport) return;
@@ -154,6 +157,7 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
         _ScheduleExportFormat.ics => 'ics',
       };
       final fileName = '$baseName.$extension';
+      final linux = defaultTargetPlatform == TargetPlatform.linux;
 
       if (format == _ScheduleExportFormat.html) {
         final dir = await _scheduleExportDirectory(guard);
@@ -163,7 +167,11 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
           (f) => f.writeAsString(_lastRawHtml, flush: true),
         )) {
           notify(
-            Platform.isWindows ? '课表网页已保存到程序目录下的 screen 文件夹' : '课表网页已保存到应用文档目录',
+            linux
+                ? '课表网页已保存到：${file.path}'
+                : Platform.isWindows
+                ? '课表网页已保存到程序目录下的 screen 文件夹'
+                : '课表网页已保存到应用文档目录',
           );
         }
         return;
@@ -187,7 +195,7 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
           mode: _s.scheduleTimeMode,
           peakShift: _s.peakShiftEnabled,
         );
-        if (Platform.isAndroid) {
+        if (!linux && Platform.isAndroid) {
           final cache = await getTemporaryDirectory();
           final dir = Directory(
             '${cache.path}${Platform.pathSeparator}exports',
@@ -217,7 +225,9 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
             file,
             (f) => f.writeAsString(icsContent, flush: true),
           )) {
-            notify('日历文件已保存到程序目录下的 screen 文件夹');
+            notify(
+              linux ? '日历文件已保存到：${file.path}' : '日历文件已保存到程序目录下的 screen 文件夹',
+            );
           }
           return;
         }
@@ -247,7 +257,7 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
             : await Isolate.run(() => _encodeScheduleJpg(pngBytes));
 
         if (!guard.active) return;
-        if (Platform.isAndroid) {
+        if (!linux && Platform.isAndroid) {
           final tmpDir = await getTemporaryDirectory();
           final tmp = File(tmpDir.path + Platform.pathSeparator + fileName);
           if (!await guard.write(
@@ -270,7 +280,9 @@ mixin _ScheduleExportSection on _SchedulePageDataSection {
             file,
             (f) => f.writeAsBytes(bytes, flush: true),
           )) {
-            notify('课表图片已保存到程序目录下的 screen 文件夹');
+            notify(
+              linux ? '课表图片已保存到：${file.path}' : '课表图片已保存到程序目录下的 screen 文件夹',
+            );
           }
         }
       } finally {

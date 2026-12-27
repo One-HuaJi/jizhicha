@@ -78,7 +78,9 @@ mixin _SchedulePageDataSection on _SchedulePageShared {
       _settings = settings;
       _syncWeek(DateTime.now());
       _loading = false;
-      _emptyMessage = '暂无本地课表，请连接校园网并认证后保存';
+      _emptyMessage = defaultTargetPlatform == TargetPlatform.linux
+          ? '暂无本地课表，请点击账号栏选择本地缓存'
+          : '暂无本地课表，请连接校园网并认证后保存';
     });
   }
 

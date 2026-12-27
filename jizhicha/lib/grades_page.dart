@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
@@ -662,7 +663,11 @@ class _GradesPageState extends State<GradesPage>
                   vertical: 32,
                 ),
                 child: Text(
-                  _hasSavedSnapshot ? '本地成绩为空' : '暂无本地成绩，请连接校园网并认证后保存',
+                  _hasSavedSnapshot
+                      ? '本地成绩为空'
+                      : defaultTargetPlatform == TargetPlatform.linux
+                      ? '暂无本地成绩，请点击「切换用户」选择本地缓存'
+                      : '暂无本地成绩，请连接校园网并认证后保存',
                   style: TextStyle(color: colorScheme.onSurfaceVariant),
                   textAlign: TextAlign.center,
                 ),

@@ -25,6 +25,10 @@ final _entry = Uri.https('jpv2-2.mycospxk.com', '/wx/ver4.5.0/index.html', {
   'v': '4.9.0',
 }).replace(fragment: ['', 'home', 'homepage', 'main'].join('/'));
 const _type = 'com.one.huaji/teaching_evaluation';
+bool get _supportsEmbeddedEvaluation =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.windows);
 
 typedef _RosterInfo = ({
   TeachingEvaluationPlan plan,
@@ -134,15 +138,16 @@ class TeachingEvaluationTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final embedded =
-        !kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.windows);
     final demo = DemoMode.of(context);
+    final browserOnly = !demo && defaultTargetPlatform == TargetPlatform.linux;
     return ListTile(
       leading: const Icon(Icons.rate_review_outlined),
       title: const Text('教学评价'),
-      subtitle: const Text('湖南科技学院 · 教学质量管理平台'),
+      subtitle: Text(
+        browserOnly
+            ? '在浏览器打开，自主填写。「我帮你填」暂仅支持 Android / Windows。'
+            : '湖南科技学院 · 教学质量管理平台',
+      ),
       trailing: const SizedBox.square(
         dimension: 48,
         child: Icon(Icons.chevron_right),
@@ -160,7 +165,7 @@ class TeachingEvaluationTile extends StatelessWidget {
             remainingExcellent: 3,
           );
           unawaited(showTeachingEvaluationSheet(context, plan));
-        } else if (embedded) {
+        } else if (_supportsEmbeddedEvaluation) {
           final mode = await chooseTeachingMode(context);
           if (mode == null || !context.mounted) return;
           Navigator.of(context).push(
@@ -321,6 +326,7 @@ class _TeachingEvaluationPageState extends State<TeachingEvaluationPage>
   @override
   void initState() {
     super.initState();
+    if (!_supportsEmbeddedEvaluation) return;
     WidgetsBinding.instance.addObserver(this);
     _log.record('opened');
     if (_assisted && widget.studentId.trim().isNotEmpty) {
@@ -2356,6 +2362,12 @@ class _TeachingEvaluationPageState extends State<TeachingEvaluationPage>
 
   @override
   Widget build(BuildContext context) {
+    if (!_supportsEmbeddedEvaluation) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('教学评价')),
+        body: const Center(child: TeachingEvaluationTile()),
+      );
+    }
     final theme = Theme.of(context);
     final showWeb = _platform || _error != null;
     final practical =

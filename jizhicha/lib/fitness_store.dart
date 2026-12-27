@@ -3,7 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
+import 'app_documents.dart';
 
 class FitnessRecord {
   final double totalScore;
@@ -42,7 +42,7 @@ class FitnessStore {
   static const String _fileName = 'fitness_latest_result.json';
 
   static Future<File> _getFile() async {
-    final dir = await getApplicationDocumentsDirectory();
+    final dir = await appDocumentsDirectory();
     return File('${dir.path}${Platform.pathSeparator}$_fileName');
   }
 

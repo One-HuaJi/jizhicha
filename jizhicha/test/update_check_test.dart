@@ -95,6 +95,7 @@ void main() {
       Abi.androidArm64: 'jizhicha-v1.1.5-arm64-v8a.apk',
       Abi.androidX64: 'jizhicha-v1.1.5-x86_64.apk',
       Abi.windowsX64: 'jizhicha-v1.1.5-windows-x64.zip',
+      Abi.linuxX64: 'jizhicha-v1.1.5-Linux-x64.tar.gz',
     };
     for (final entry in packages.entries) {
       test('${entry.key} 只选本架构的安装包，忽略校验文件和其他版本', () {
@@ -105,6 +106,7 @@ void main() {
               asset(entry.value.replaceFirst('1.1.5', '1.1.4')),
               asset('jizhicha-1.1.5-Windows.zip'),
               asset('jizhicha-1.1.5-arm64.apk'),
+              asset('jizhicha-Linux-x64.tar.gz'),
               ...packages.values.map(asset),
             ],
           ),
@@ -194,7 +196,42 @@ void main() {
       expect(older!.hasUpdate, isFalse);
     });
 
-    testWidgets('更新弹窗区分 Windows 下载和无可用安装包的发布页', (tester) async {
+    test('Linux 也能识别 CI 产出的无版本号归档', () {
+      for (final name in ['jizhicha-Linux-x64.tar.gz', 'Linux-x64.tar.gz']) {
+        final result = parseLatestReleaseJson(
+          release(assets: [asset(name)]),
+          abi: Abi.linuxX64,
+        );
+        expect(result!.assetName, name);
+        expect(result.downloadUrl, asset(name)['browser_download_url']);
+      }
+    });
+
+    test('Linux 缺包、架构不符或仅有校验文件时回退到发布页', () {
+      final data = release(
+        tag: 'v99.0.0',
+        assets: [
+          asset('jizhicha-v99.0.0-Linux-x64.tar.gz.sha256'),
+          asset('jizhicha-v99.0.0-Linux-arm64.tar.gz'),
+          asset('jizhicha-v99.0.0-Windows-x64.zip'),
+        ],
+      );
+      final result = parseLatestReleaseJson(data, abi: Abi.linuxX64)!;
+      expect(result.hasDownload, isFalse);
+      expect(result.downloadUrl, data['html_url']);
+      expect(result.statusText, contains('发布页'));
+      final x64 = release(assets: [asset('jizhicha-1.1.5-Linux-x64.tar.gz')]);
+      expect(
+        parseLatestReleaseJson(x64, abi: Abi.linuxX64)!.hasDownload,
+        isTrue,
+      );
+      expect(
+        parseLatestReleaseJson(x64, abi: Abi.linuxArm64)!.hasDownload,
+        isFalse,
+      );
+    });
+
+    testWidgets('更新弹窗区分 Windows、Linux 下载和无可用安装包的发布页', (tester) async {
       Future<void> open(UpdateCheckOk result) async {
         await tester.pumpWidget(const MaterialApp(home: Scaffold()));
         final context = tester.element(find.byType(Scaffold));
@@ -216,6 +253,9 @@ void main() {
       final data = release(assets: [asset(packages[Abi.windowsX64]!)]);
       await open(parseLatestReleaseJson(data, abi: Abi.windowsX64)!);
       await open(parseLatestReleaseJson(data, abi: Abi.androidX64)!);
+      await open(parseLatestReleaseJson(data, abi: Abi.linuxX64)!);
+      final linux = release(assets: [asset(packages[Abi.linuxX64]!)]);
+      await open(parseLatestReleaseJson(linux, abi: Abi.linuxX64)!);
     });
   });
 

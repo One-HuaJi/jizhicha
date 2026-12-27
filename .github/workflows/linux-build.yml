@@ -1,0 +1,57 @@
+name: linux-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'jizhicha/linux/**'
+      - 'jizhicha/lib/**'
+      - 'jizhicha/pubspec.*'
+      - '.github/workflows/linux-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: jizhicha
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: 安装 Linux 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake ninja-build pkg-config \
+            libgtk-3-dev libsecret-1-dev liblzma-dev
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter config --enable-linux-desktop
+      - run: flutter analyze --no-fatal-infos --no-pub
+      - run: flutter build linux --release --no-pub
+
+      - name: 打包 Linux x64 并生成校验和
+        run: |
+          tar -czf jizhicha-Linux-x64.tar.gz -C build/linux/x64/release bundle
+          sha256sum jizhicha-Linux-x64.tar.gz > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: jizhicha-Linux-x64
+          path: |
+            jizhicha/jizhicha-Linux-x64.tar.gz
+            jizhicha/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0

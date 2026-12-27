@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jizhicha/app_settings.dart';
 import 'package:jizhicha/schedule_time.dart';
@@ -204,6 +205,19 @@ void main() {
   group('真实文件往返（先备份原文件，finally 原样还原）', () {
     /// 与 `AppSettings._file()` 同一条路径规则（Windows 走 %APPDATA%）。
     File realSettingsFile() {
+      if (Platform.isLinux) {
+        // Flutter 测试没有注册 Linux path_provider，隔离到临时文档目录。
+        final dir = Directory.systemTemp.createTempSync('jzc-settings-');
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (_) async => dir.path);
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          dir.deleteSync();
+        });
+        return File('${dir.path}/jizhicha_settings.json');
+      }
       final base =
           Platform.environment['APPDATA'] ??
           Platform.environment['HOME'] ??
@@ -212,6 +226,7 @@ void main() {
     }
 
     test('save() → load() 往返 + 老文件（无新字段 / 无 _v）兼容', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
       final file = realSettingsFile();
       final existedBefore = file.existsSync();
       final originalBytes = existedBefore ? file.readAsBytesSync() : null;

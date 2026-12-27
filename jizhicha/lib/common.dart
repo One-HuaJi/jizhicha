@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'app_bootstrap_page.dart';
@@ -163,36 +164,79 @@ Future<StoredAccount?> pickSavedEducationAccount(
   );
 }
 
+/// 离线缓存可以随用户迁移，安全存储中的密码则不能跨平台迁移。
+Future<String?> _pickLocalStudentId(BuildContext context) {
+  var id = '';
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('查看本地课表和成绩'),
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('请将自己的 jizhicha_offline 缓存文件夹放到用户文档目录，再输入对应学号。无需密码。'),
+          const SizedBox(height: 16),
+          TextField(
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '学号'),
+            onChanged: (value) => id = value.trim(),
+            onSubmitted: (_) => Navigator.pop(ctx, id),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, id),
+          child: const Text('查看'),
+        ),
+      ],
+    ),
+  );
+}
+
 /// 切换仅影响当前展示与教务 Cookie；校园加速器不会断开。
 Future<void> switchToSavedAccount(
   BuildContext context, {
   required String currentStudentId,
 }) async {
-  final account = await pickSavedEducationAccount(
-    context,
-    currentStudentId: currentStudentId,
-  );
-  if (account == null ||
-      account.username == currentStudentId ||
-      !context.mounted) {
+  final localOnly = defaultTargetPlatform == TargetPlatform.linux;
+  final id = localOnly
+      ? await _pickLocalStudentId(context)
+      : (await pickSavedEducationAccount(
+          context,
+          currentStudentId: currentStudentId,
+        ))?.username;
+  if (id == null || id.isEmpty || id == currentStudentId || !context.mounted) {
     return;
   }
-  final confirmed = await confirmAccountAction(context, message: '确定切换吗？');
-  if (!confirmed) return;
+  if (!localOnly && !await confirmAccountAction(context, message: '确定切换吗？')) {
+    return;
+  }
 
   await JwxtClient().resetSession();
-  final cached = await ScheduleCacheStore.loadLatest(account.username);
-  final profile = await UserDataCacheStore.loadProfile(account.username);
+  final cached = await ScheduleCacheStore.loadLatest(id);
+  final profile = await UserDataCacheStore.loadProfile(id);
   // Keep the single global widget cache aligned with the newly selected
   // account. If it has no schedule, writeCurrentSchedule clears prior data.
-  await WidgetScheduleStore.writeCurrentSchedule(account.username);
+  await WidgetScheduleStore.writeCurrentSchedule(id);
   if (!context.mounted) return;
   final hasLocalData = cached != null || profile != null;
+  if (localOnly && !hasLocalData) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('未找到该学号的本地缓存，请检查学号和文档目录')));
+    return;
+  }
   // 原先这里走 buildAccountDestination 注入回调，现改为编译期直接依赖：
   // 依赖方向固定为 common → pages，由本文件单向导入各页面即可。
   // 不再需要运行时可空的函数指针（漏注入会在运行时才崩，且测试覆盖不到）。
   final destination = hasLocalData
-      ? HomePage(studentId: account.username)
+      ? HomePage(studentId: id)
       : VpnSetupPage(
           mode: AppMode.education,
           // 与「首次进入」保持一致：目标账号在本机还没有数据时，用户要的是

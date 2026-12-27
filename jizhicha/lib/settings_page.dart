@@ -1,10 +1,14 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'academic_calendar.dart';
+import 'app_mode.dart';
 import 'app_settings.dart';
+import 'auth/vpn_setup_page.dart';
 import 'campus_environment.dart';
+import 'campus_vpn.dart';
 import 'common.dart';
 import 'credential_store.dart';
 import 'fitness_store.dart';
@@ -538,32 +542,44 @@ class _SettingsPageState extends State<SettingsPage> {
 
           // ==================== 校园网设置 ====================
           _buildSectionHeader(Icons.wifi, '校园网设置'),
-          Card(
-            child: Column(
-              children: [
-                SwitchListTile(
-                  title: const Text(
-                    '打开 App 后自动连接校园网',
-                    style: TextStyle(fontWeight: FontWeight.bold),
+          if (defaultTargetPlatform == TargetPlatform.linux)
+            Card(
+              child: ListTile(
+                title: const Text('独立工具 husevpn'),
+                subtitle: const Text(linuxVpnNotice),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const VpnSetupPage(mode: AppMode.vpnOnly),
                   ),
-                  subtitle: const Text(
-                    '启动或回到前台时自动连接，掉线后重连。关闭后按需连接。',
-                  ),
-                  secondary: Icon(
-                    Icons.autorenew,
-                    color: colorScheme.primary,
-                  ),
-                  value: s.autoConnectCampus,
-                  onChanged: _settings == null
-                      ? null
-                      : (v) {
-                          setState(() => _settings!.autoConnectCampus = v);
-                          _persist(notify: true);
-                        },
                 ),
-              ],
+              ),
+            )
+          else
+            Card(
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    title: const Text(
+                      '打开 App 后自动连接校园网',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: const Text('启动或回到前台时自动连接，掉线后重连。关闭后按需连接。'),
+                    secondary: Icon(
+                      Icons.autorenew,
+                      color: colorScheme.primary,
+                    ),
+                    value: s.autoConnectCampus,
+                    onChanged: _settings == null
+                        ? null
+                        : (v) {
+                            setState(() => _settings!.autoConnectCampus = v);
+                            _persist(notify: true);
+                          },
+                  ),
+                ],
+              ),
             ),
-          ),
           const SizedBox(height: 18),
 
           // ==================== 成绩设置 ====================
@@ -629,28 +645,30 @@ class _SettingsPageState extends State<SettingsPage> {
           const SizedBox(height: 18),
 
           // ==================== 教务登录设置 ====================
-          _buildSectionHeader(Icons.verified_user, '教务登录'),
-          Card(
-            child: SwitchListTile(
-              title: const Text(
-                '自动识别验证码',
-                style: TextStyle(fontWeight: FontWeight.bold),
+          if (defaultTargetPlatform != TargetPlatform.linux) ...[
+            _buildSectionHeader(Icons.verified_user, '教务登录'),
+            Card(
+              child: SwitchListTile(
+                title: const Text(
+                  '自动识别验证码',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: const Text('在本机识别并填入，可手动修改。'),
+                secondary: Icon(
+                  Icons.document_scanner,
+                  color: colorScheme.primary,
+                ),
+                value: s.captchaOcrEnabled,
+                onChanged: _settings == null
+                    ? null
+                    : (v) {
+                        setState(() => _settings!.captchaOcrEnabled = v);
+                        _persist(notify: true);
+                      },
               ),
-              subtitle: const Text('在本机识别并填入，可手动修改。'),
-              secondary: Icon(
-                Icons.document_scanner,
-                color: colorScheme.primary,
-              ),
-              value: s.captchaOcrEnabled,
-              onChanged: _settings == null
-                  ? null
-                  : (v) {
-                      setState(() => _settings!.captchaOcrEnabled = v);
-                      _persist(notify: true);
-                    },
             ),
-          ),
-          const SizedBox(height: 18),
+            const SizedBox(height: 18),
+          ],
 
           // ==================== 账号操作 ====================
           _buildSectionHeader(Icons.account_circle, '账号'),
@@ -663,14 +681,22 @@ class _SettingsPageState extends State<SettingsPage> {
                     color: colorScheme.primary,
                   ),
                   title: const Text('切换用户'),
-                  subtitle: const Text('保持校园加速器，只切换本地保存的教务账号'),
+                  subtitle: Text(
+                    defaultTargetPlatform == TargetPlatform.linux
+                        ? '按学号查看本地缓存的课表和成绩'
+                        : '保持校园加速器，只切换本地保存的教务账号',
+                  ),
                   onTap: _accountActionLoading ? null : _switchUser,
                 ),
                 const Divider(height: 1),
                 ListTile(
                   leading: Icon(Icons.logout, color: colorScheme.error),
                   title: const Text('退出登录'),
-                  subtitle: const Text('断开校园加速器，返回应用主页面'),
+                  subtitle: Text(
+                    defaultTargetPlatform == TargetPlatform.linux
+                        ? '返回离线主页，不影响独立工具 husevpn'
+                        : '断开校园加速器，返回应用主页面',
+                  ),
                   onTap: _accountActionLoading ? null : _logout,
                 ),
                 const Divider(height: 1),
