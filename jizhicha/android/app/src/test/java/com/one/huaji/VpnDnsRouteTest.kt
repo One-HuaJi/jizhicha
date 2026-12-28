@@ -8,12 +8,12 @@ class VpnDnsRouteTest {
     @Test
     fun gatewayDnsServersEachNeedOneHostRoute() {
         val status = JSONObject(
-            """{"dns_servers":["172.16.0.10","172.16.0.11","172.16.0.12"," 172.16.0.10 "]}""",
+            """{"dns_servers":["198.51.100.10","198.51.100.11","198.51.100.12"," 198.51.100.10 "]}""",
         )
         val servers = mutableListOf<Pair<String, Boolean>>()
         forEachVpnDnsServer(status, emptySet()) { server, needsRoute -> servers.add(server to needsRoute) }
         assertEquals(
-            listOf("172.16.0.10" to true, "172.16.0.11" to true, "172.16.0.12" to true),
+            listOf("198.51.100.10" to true, "198.51.100.11" to true, "198.51.100.12" to true),
             servers,
         )
     }
@@ -21,13 +21,13 @@ class VpnDnsRouteTest {
     @Test
     fun existingHostRouteSkipsOnlyTheRouteAndInvalidServersAreIgnored() {
         val status = JSONObject(
-            """{"dns_servers":[null," ","jw.huse.cn","::1","172.16.0","172.16.0.256","172.16.0.01",
-                "0.0.0.0","127.0.0.1","224.0.0.1"," 172.16.0.10 ","172.16.0.11"]}""",
+            """{"dns_servers":[null," ","jw.huse.cn","::1","198.51.100","198.51.100.256","198.51.100.01",
+                "0.0.0.0","127.0.0.1","224.0.0.1"," 198.51.100.10 ","198.51.100.11"]}""",
         )
         val servers = mutableListOf<Pair<String, Boolean>>()
-        forEachVpnDnsServer(status, setOf("172.16.0.10")) { server, needsRoute ->
+        forEachVpnDnsServer(status, setOf("198.51.100.10")) { server, needsRoute ->
             servers.add(server to needsRoute)
         }
-        assertEquals(listOf("172.16.0.10" to false, "172.16.0.11" to true), servers)
+        assertEquals(listOf("198.51.100.10" to false, "198.51.100.11" to true), servers)
     }
 }
