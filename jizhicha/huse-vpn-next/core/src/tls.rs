@@ -14,15 +14,21 @@ use zeroize::{Zeroize, Zeroizing};
 const V12: [u8; 2] = [0x03, 0x03];
 const MAX_SERVER_HANDSHAKE_BYTES: usize = 1024 * 1024;
 
-/// SHA-256 pins of the DER-encoded SubjectPublicKeyInfo accepted for the
-/// school's fixed Gateway endpoint. The current key was independently read
-/// from `222.243.204.22:6443` on 2026-08-21. Keep the previous pin beside a
-/// replacement during a planned school-side key rotation, then remove it
-/// after the transition window.
-const GATEWAY_SPKI_SHA256_PINS: [[u8; 32]; 1] = [[
-    0x3e, 0xd8, 0x79, 0xfb, 0x63, 0x68, 0x6c, 0x3d, 0x14, 0xae, 0x54, 0x97, 0xc7, 0x0d, 0x68, 0x51,
-    0x97, 0x93, 0x44, 0xbd, 0xe4, 0x2b, 0x5b, 0x67, 0xa1, 0x16, 0x32, 0x78, 0xf8, 0xdf, 0x40, 0x13,
-]];
+/// SHA-256 pins of the DER-encoded SubjectPublicKeyInfo for `222.243.204.22:6443`.
+const GATEWAY_SPKI_SHA256_PINS: [[u8; 32]; 2] = [
+    // Primary: gateway certificate rotation, 2026-12-28 to 2026-12-30.
+    [
+        0x37, 0x63, 0xeb, 0x69, 0x71, 0x44, 0xcd, 0x28, 0x41, 0x50, 0x9b, 0xea, 0x61, 0x98, 0x5b,
+        0x3a, 0x0e, 0xdd, 0x47, 0xb8, 0x56, 0xa5, 0xb4, 0xe5, 0x0e, 0xa7, 0x51, 0xa5, 0xc5, 0xba,
+        0x8b, 0x14,
+    ],
+    // Previous key observed on 2026-08-21. Remove after the transition window.
+    [
+        0x3e, 0xd8, 0x79, 0xfb, 0x63, 0x68, 0x6c, 0x3d, 0x14, 0xae, 0x54, 0x97, 0xc7, 0x0d, 0x68,
+        0x51, 0x97, 0x93, 0x44, 0xbd, 0xe4, 0x2b, 0x5b, 0x67, 0xa1, 0x16, 0x32, 0x78, 0xf8, 0xdf,
+        0x40, 0x13,
+    ],
+];
 
 fn verify_gateway_spki_pin(spki_der: &[u8]) -> Result<()> {
     let digest = Sha256::digest(spki_der);
@@ -1265,14 +1271,30 @@ mod tests {
 
     #[test]
     fn accepts_only_the_pinned_gateway_spki() {
-        let spki = BASE64
-            .decode("MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCxiIN/pAoIjnB9DjbRsQEQuNYbs/C51yzemJBXONrSNMIUINCG8ex7oPyYw+zGSwH/5sAF3eCxgkBQxHl0xd55+p/IBXZmJbkNYlEegdnWqA0NxDhMoTzq5uHbXz7FGV39ZJHw9CLxRE5Uq0NzlqsrdZCDHHed1fZQCngp6HPC/wIDAQAB")
-            .unwrap();
-        verify_gateway_spki_pin(&spki).unwrap();
+        const CURRENT_SPKI: &str = concat!(
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsmpLVHYvxOLGSqoJnsum",
+            "unPs4E+BTgJZg1EAh7UyyijN657HBKbcyZBuUmRWGL1eeQdyfoxDnrknE33lj/ld",
+            "fTgwWU7TRApShMtsjJOsvJG/pa8ciTcMs3+RzmBR2HqP5t8dY3iyAuycD2D/3E+v",
+            "krWaYL80FK6PXlnQIYUcr5RcM8RS2SUwykBPTpCBOSmQfTRp7UQ/FElBT6lK79eE",
+            "DALLFG33Ta29IKAir1DnNeZ+o+NQP0d/glYUDhkT2bUbAoIC0Vb9oxruRYivRXdy",
+            "XDpek7K/aFILdklKfJMoZAjc+w5e6C/Yjqbu2JFBXXw1BiBRYJNv1SUWAD1vCy4g",
+            "awIDAQAB",
+        );
+        const PREVIOUS_SPKI: &str = concat!(
+            "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCxiIN/pAoIjnB9DjbRsQEQuNYb",
+            "s/C51yzemJBXONrSNMIUINCG8ex7oPyYw+zGSwH/5sAF3eCxgkBQxHl0xd55+p/I",
+            "BXZmJbkNYlEegdnWqA0NxDhMoTzq5uHbXz7FGV39ZJHw9CLxRE5Uq0NzlqsrdZCD",
+            "HHed1fZQCngp6HPC/wIDAQAB",
+        );
 
-        let mut substituted = spki;
-        *substituted.last_mut().unwrap() ^= 1;
-        assert!(verify_gateway_spki_pin(&substituted).is_err());
+        for (index, encoded) in [CURRENT_SPKI, PREVIOUS_SPKI].into_iter().enumerate() {
+            let mut spki = BASE64.decode(encoded).unwrap();
+            verify_gateway_spki_pin(&spki).unwrap();
+            assert_eq!(Sha256::digest(&spki)[..], GATEWAY_SPKI_SHA256_PINS[index]);
+
+            *spki.last_mut().unwrap() ^= 1;
+            assert!(verify_gateway_spki_pin(&spki).is_err());
+        }
     }
 
     #[test]
